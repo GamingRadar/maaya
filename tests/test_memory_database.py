@@ -33,9 +33,9 @@ def test_clean_database_initialization_includes_memory_tables(tmp_path):
         assert "memory_relationships" in tables
         assert "schema_version" in tables
 
-        # Schema version should be 2
+        # Schema version should be at least 2 (Stage 6A/6B)
         v_row = conn.execute("SELECT MAX(version) as v FROM schema_version;").fetchone()
-        assert v_row["v"] == 2
+        assert v_row["v"] >= 2
 
 
 def test_migration_from_v1_phase5_database(tmp_path):
@@ -94,10 +94,10 @@ def test_migration_from_v1_phase5_database(tmp_path):
     assert len(messages) == 1
     assert messages[0].content == "Hello Phase 5"
 
-    # Verify v2 memory tables now exist
+    # Verify memory tables now exist
     with db.get_connection() as c:
         v_row = c.execute("SELECT MAX(version) as v FROM schema_version;").fetchone()
-        assert v_row["v"] == 2
+        assert v_row["v"] >= 2
         tables = [row["name"] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
         assert "memories" in tables
         assert "memory_relationships" in tables

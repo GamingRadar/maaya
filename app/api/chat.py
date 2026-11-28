@@ -1,5 +1,6 @@
 """Chat API route handlers."""
 
+import asyncio
 import json
 import logging
 from json import JSONDecodeError
@@ -19,6 +20,9 @@ from app.engine.exceptions import (
 )
 from app.engine.gemma import GemmaEngine
 from app.memory.database import Message
+from app.memory.extractor import GemmaExtractionAdapter
+from app.memory.processor import ExtractionProcessor
+from app.memory.retrieval import MemoryRetrievalService, format_memories_for_prompt
 
 logger = logging.getLogger("maaya.api.chat")
 
@@ -27,6 +31,12 @@ engine = GemmaEngine(
     inference_settings=settings.inference,
     personality_settings=settings.personality,
 )
+
+# Stage 6B services
+extraction_adapter = GemmaExtractionAdapter(engine)
+extraction_processor = ExtractionProcessor(db, extraction_adapter)
+retrieval_service = MemoryRetrievalService(db)
+
 
 
 def generate_title_from_message(message: str, max_length: int = 36) -> str:
@@ -124,25 +134,55 @@ async def chat_handler(request: Request) -> JSONResponse:
             new_title = generate_title_from_message(message)
             db.update_conversation_title(conversation_id, new_title)
 
-    # 5. Invoke inference engine with clean error handling
+    # 5. Retrieve relevant memories for prompt context (bounded to top relevant)
+    # Branch scope handling: check if body specifies branch_id
+    branch_id = body.get("branch_id")
+    memory_context_str = ""
+    try:
+        retrieved_memories = retrieval_service.retrieve_relevant_memories(
+            query=message,
+            branch_id=branch_id,
+            max_results=3,
+        )
+        if retrieved_memories:
+            memory_context_str = format_memories_for_prompt(retrieved_memories)
+    except Exception as exc:
+        logger.warning("Failed to retrieve memories for prompt: %s", exc)
+
     # Convert history_messages to role/content list
-    history_payload = [
-        {"role": m.role, "content": m.content}
-        for m in history_messages
-        if m.status == "completed"
-    ] if conv else None
+    history_payload = []
+    if memory_context_str:
+        # Prepend memory context into system instructions
+        history_payload.append({"role": "system", "content": memory_context_str})
+
+    if conv:
+        history_payload.extend([
+            {"role": m.role, "content": m.content}
+            for m in history_messages
+            if m.status == "completed"
+        ])
+
+    effective_history = history_payload if (conv or memory_context_str) else None
 
     try:
-        result = await engine.generate(message, history=history_payload)
+        result = await engine.generate(message, history=effective_history)
 
-        # If conversation exists, persist assistant response
-        if conv:
+        # If conversation exists, persist assistant response and enqueue extraction
+        if conv and user_msg_id:
             db.add_message(
                 conversation_id=conversation_id,
                 role="assistant",
                 content=result.text,
                 status="completed",
             )
+            # Enqueue durable extraction job for the user turn
+            try:
+                db.enqueue_extraction_job(
+                    conversation_id=conversation_id,
+                    message_id=user_msg_id,
+                )
+            except Exception as e_job:
+                logger.warning("Failed to enqueue extraction job: %s", e_job)
 
         resp_payload = {
             "response": result.text,

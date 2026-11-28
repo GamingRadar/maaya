@@ -14,13 +14,20 @@ from app.api.conversations import (
     list_conversations_handler,
 )
 from app.api.memory import (
+    archive_memory_handler,
     create_memory_handler,
     create_relationship_handler,
     delete_memory_handler,
     delete_relationship_handler,
+    get_extraction_job_handler,
     get_memory_handler,
+    get_or_generate_summary_handler,
+    list_extraction_jobs_handler,
     list_memories_handler,
     list_relationships_handler,
+    list_summaries_handler,
+    query_memories_handler,
+    retry_extraction_job_handler,
     update_memory_handler,
 )
 from app.config import settings
@@ -59,12 +66,19 @@ routes = [
     Route("/conversations/{conversation_id}", endpoint=delete_conversation_handler, methods=["DELETE"]),
     Route("/memories", endpoint=create_memory_handler, methods=["POST"]),
     Route("/memories", endpoint=list_memories_handler, methods=["GET"]),
+    Route("/memories/search", endpoint=query_memories_handler, methods=["GET"]),
+    Route("/memories/jobs", endpoint=list_extraction_jobs_handler, methods=["GET"]),
+    Route("/memories/jobs/{job_id}", endpoint=get_extraction_job_handler, methods=["GET"]),
+    Route("/memories/jobs/{job_id}/retry", endpoint=retry_extraction_job_handler, methods=["POST"]),
+    Route("/memories/summaries", endpoint=list_summaries_handler, methods=["GET"]),
+    Route("/memories/summaries/{level}/{target_id}", endpoint=get_or_generate_summary_handler, methods=["GET"]),
     Route("/memories/relationships", endpoint=create_relationship_handler, methods=["POST"]),
     Route("/memories/relationships", endpoint=list_relationships_handler, methods=["GET"]),
     Route("/memories/relationships/{relationship_id}", endpoint=delete_relationship_handler, methods=["DELETE"]),
     Route("/memories/{memory_id}", endpoint=get_memory_handler, methods=["GET"]),
     Route("/memories/{memory_id}", endpoint=update_memory_handler, methods=["PATCH"]),
     Route("/memories/{memory_id}", endpoint=delete_memory_handler, methods=["DELETE"]),
+    Route("/memories/{memory_id}/archive", endpoint=archive_memory_handler, methods=["POST"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 

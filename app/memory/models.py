@@ -52,6 +52,22 @@ class RelationshipType(str, Enum):
     CAUSED_BY = "caused_by"      # Causal relationship
 
 
+class JobStatus(str, Enum):
+    """Execution state of a persistent background job."""
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class SummaryLevel(str, Enum):
+    """Hierarchy levels for structured summaries."""
+    CONVERSATION = "conversation"
+    PROJECT = "project"
+    USER_CONTEXT = "user_context"
+
+
+
 @dataclass
 class Memory:
     """Foundational domain model representing a persistent unit of memory."""
@@ -107,3 +123,45 @@ class MemoryRelationship:
             raise ValueError("A memory cannot have a relationship with itself")
         if isinstance(self.relationship_type, str):
             self.relationship_type = RelationshipType(self.relationship_type)
+
+
+@dataclass
+class ExtractionJob:
+    """Durable job record for extracting memories from messages."""
+    id: str
+    conversation_id: str
+    message_id: str
+    status: JobStatus = JobStatus.PENDING
+    retry_count: int = 0
+    max_retries: int = 3
+    error_message: Optional[str] = None
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    completed_at: Optional[str] = None
+
+    def __post_init__(self):
+        if isinstance(self.status, str):
+            self.status = JobStatus(self.status)
+
+
+@dataclass
+class Summary:
+    """Hierarchical structured summary."""
+    id: str
+    level: SummaryLevel
+    target_id: str  # conversation_id, project_id, or "user"
+    content: str
+    source_references: List[str] = field(default_factory=list)  # list of memory_ids or message_ids
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+    def __post_init__(self):
+        if isinstance(self.level, str):
+            self.level = SummaryLevel(self.level)
+        if isinstance(self.source_references, str):
+            import json
+            try:
+                self.source_references = json.loads(self.source_references)
+            except Exception:
+                self.source_references = [self.source_references]
+

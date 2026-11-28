@@ -208,14 +208,19 @@ def test_delete_memory_soft_and_hard():
     assert res1.status_code == 201
     m1 = res1.json()
 
-    # Soft delete (default status='archived')
+    # Soft delete (status='deleted')
     del_res = client.delete(f"/memories/{m1['id']}")
     assert del_res.status_code == 200
-    assert del_res.json()["status"] == "archived"
+    assert del_res.json()["status"] == "deleted"
 
-    # Query without include_deleted: should not appear in active list if filtering active
+    # Query active memories: soft deleted should not appear in active list
     res = client.get("/memories?status=active")
     assert all(m["id"] != m1["id"] for m in res.json())
+
+    # Archive test
+    res_arch = client.post(f"/memories/{m1['id']}/archive")
+    assert res_arch.status_code == 200
+    assert res_arch.json()["status"] == "archived"
 
     # Create memory 2
     res2 = client.post("/memories", json={

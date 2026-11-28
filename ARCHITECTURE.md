@@ -109,7 +109,24 @@ MAAYA is an offline-first personal AI assistant and reflective thinking partner 
     - Directed links between memories: `supersedes`, `supports`, `contradicts`, `relates_to`, `part_of`, `caused_by`.
     - Enforces non-self-referencing and unique `(source_memory_id, target_memory_id, relationship_type)`.
     - Cascading deletion when either referenced memory is hard-deleted.
-- **Note on Future Scope:** Stage 6A establishes the foundational data architecture, domain models, and RESTful APIs. Automatic memory extraction via LLM, embeddings, vector indexing, and UI graph visualization belong to later stages.
+  - **Automatic Memory Extraction & Durable Processing (Stage 6B - Schema v3):**
+    - Pluggable `ExtractionModelAdapter` interface cleanly separating extraction prompts from storage logic.
+    - `GemmaExtractionAdapter` issues compact JSON extraction prompts to the local LLM.
+    - Validates model output, strips markdown fences, filters casual greetings and filler utterances, and guards against sensitive data indexing.
+    - Durable SQLite job queue (`extraction_jobs` table) with retry counting and crash recovery (`recover_stale_jobs`).
+    - Decoupled from user response latency via asynchronous background processing.
+  - **Deduplication & Conflict Awareness (Stage 6B):**
+    - Token overlap Jaccard similarity and normalization matching.
+    - Detects explicit user corrections to atomically supersede older facts.
+    - Preserves conflicting information by linking memories via `CONTRADICTS` relationships rather than silently clobbering truth.
+  - **Memory Retrieval & Strict Branch Isolation (Stage 6B):**
+    - Scored retrieval based on keyword matching, category weights, and epistemic confidence.
+    - Strict branch scoping: shared context cannot leak branch memories; branch context can access shared + its own branch memories without cross-branch pollution.
+    - Injects top-k memories into chat prompt as labeled background context without overriding system instructions.
+  - **Hierarchical Summaries (Stage 6B):**
+    - `summaries` table tracks structured summaries at 3 levels: `conversation`, `project`, and `user_context`.
+    - Retains traceability to source messages and memories without replacing raw conversation logs.
+- **Note on Future Scope:** Stage 6B establishes automated extraction, durable jobs, retrieval, and hierarchical summaries. Semantic embeddings, vector databases, and UI graph visualization belong to later stages.
 
 ### `app.projects` (Idea Vault & Planning)
 - Manages discrete user projects, goals, decisions, and related tasks.

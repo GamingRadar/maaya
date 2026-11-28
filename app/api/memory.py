@@ -11,16 +11,55 @@ from starlette.responses import JSONResponse
 from app.api.conversations import db
 from app.memory.models import (
     EpistemicStatus,
+    ExtractionJob,
+    JobStatus,
     Memory,
     MemoryCategory,
     MemoryRelationship,
     MemoryScope,
     MemoryStatus,
     RelationshipType,
+    Summary,
+    SummaryLevel,
     utc_now_iso,
 )
+from app.memory.retrieval import MemoryRetrievalService
+from app.memory.summarizer import HierarchicalSummarizer
 
 logger = logging.getLogger("maaya.api.memory")
+
+retrieval_service = MemoryRetrievalService(db)
+summarizer = HierarchicalSummarizer(db)
+
+
+def _job_to_dict(j: ExtractionJob) -> Dict[str, Any]:
+    """Serialize an ExtractionJob domain object to a JSON-safe dictionary."""
+    return {
+        "id": j.id,
+        "conversation_id": j.conversation_id,
+        "message_id": j.message_id,
+        "status": j.status.value,
+        "retry_count": j.retry_count,
+        "max_retries": j.max_retries,
+        "error_message": j.error_message,
+        "created_at": j.created_at,
+        "updated_at": j.updated_at,
+        "completed_at": j.completed_at,
+    }
+
+
+def _summary_to_dict(s: Summary) -> Dict[str, Any]:
+    """Serialize a Summary domain object to a JSON-safe dictionary."""
+    return {
+        "id": s.id,
+        "level": s.level.value,
+        "target_id": s.target_id,
+        "content": s.content,
+        "source_references": s.source_references,
+        "created_at": s.created_at,
+        "updated_at": s.updated_at,
+    }
+
 
 
 def _memory_to_dict(m: Memory) -> Dict[str, Any]:
@@ -279,7 +318,7 @@ async def update_memory_handler(request: Request) -> JSONResponse:
 
 
 async def delete_memory_handler(request: Request) -> JSONResponse:
-    """Handle DELETE /memories/{memory_id} - Archive or delete a memory."""
+    """Handle DELETE /memories/{memory_id} - Soft-delete or hard-delete a memory."""
     memory_id = request.path_params.get("memory_id")
     if not memory_id:
         return JSONResponse({"error": "Missing memory_id"}, status_code=400)
@@ -293,13 +332,36 @@ async def delete_memory_handler(request: Request) -> JSONResponse:
     if success:
         return JSONResponse(
             {
-                "status": "deleted" if hard else "archived",
+                "status": "deleted",
                 "id": memory_id,
                 "hard_delete": hard,
             },
             status_code=200,
         )
     return JSONResponse({"error": "Failed to delete memory"}, status_code=500)
+
+
+async def archive_memory_handler(request: Request) -> JSONResponse:
+    """Handle POST /memories/{memory_id}/archive - Archive a memory."""
+    memory_id = request.path_params.get("memory_id")
+    if not memory_id:
+        return JSONResponse({"error": "Missing memory_id"}, status_code=400)
+
+    mem = db.get_memory(memory_id)
+    if not mem:
+        return JSONResponse({"error": "Memory not found"}, status_code=404)
+
+    success = db.archive_memory(memory_id)
+    if success:
+        return JSONResponse(
+            {
+                "status": "archived",
+                "id": memory_id,
+            },
+            status_code=200,
+        )
+    return JSONResponse({"error": "Failed to archive memory"}, status_code=500)
+
 
 
 async def create_relationship_handler(request: Request) -> JSONResponse:
@@ -379,4 +441,107 @@ async def delete_relationship_handler(request: Request) -> JSONResponse:
     if success:
         return JSONResponse({"deleted": True, "id": rel_id}, status_code=200)
     return JSONResponse({"error": "Relationship not found"}, status_code=404)
+
+
+# --------------------------------------------------------------------------
+# Retrieval & Query Handlers (Stage 6B)
+# --------------------------------------------------------------------------
+
+async def query_memories_handler(request: Request) -> JSONResponse:
+    """Handle GET /memories/search - Semantic/keyword query with branch isolation."""
+    query = request.query_params.get("q", "")
+    branch_id = request.query_params.get("branch_id")
+    limit = int(request.query_params.get("limit", 5))
+
+    retrieved = retrieval_service.retrieve_relevant_memories(
+        query=query,
+        branch_id=branch_id,
+        max_results=limit,
+    )
+    return JSONResponse(
+        [
+            {
+                "memory": _memory_to_dict(r.memory),
+                "relevance_score": r.relevance_score,
+                "matched_terms": r.matched_terms,
+            }
+            for r in retrieved
+        ],
+        status_code=200,
+    )
+
+
+# --------------------------------------------------------------------------
+# Extraction Jobs Handlers (Stage 6B)
+# --------------------------------------------------------------------------
+
+async def list_extraction_jobs_handler(request: Request) -> JSONResponse:
+    """Handle GET /memories/jobs - List background extraction jobs."""
+    status_str = request.query_params.get("status")
+    status = JobStatus(status_str) if status_str else None
+    conv_id = request.query_params.get("conversation_id")
+
+    jobs = db.list_extraction_jobs(status=status, conversation_id=conv_id)
+    return JSONResponse([_job_to_dict(j) for j in jobs], status_code=200)
+
+
+async def get_extraction_job_handler(request: Request) -> JSONResponse:
+    """Handle GET /memories/jobs/{job_id} - Fetch a specific extraction job."""
+    job_id = request.path_params.get("job_id")
+    job = db.get_extraction_job(job_id)
+    if not job:
+        return JSONResponse({"error": "Job not found"}, status_code=404)
+    return JSONResponse(_job_to_dict(job), status_code=200)
+
+
+async def retry_extraction_job_handler(request: Request) -> JSONResponse:
+    """Handle POST /memories/jobs/{job_id}/retry - Retry a failed job."""
+    job_id = request.path_params.get("job_id")
+    job = db.get_extraction_job(job_id)
+    if not job:
+        return JSONResponse({"error": "Job not found"}, status_code=404)
+
+    success = db.retry_failed_job(job_id)
+    if success:
+        updated = db.get_extraction_job(job_id)
+        return JSONResponse(_job_to_dict(updated), status_code=200)
+    return JSONResponse({"error": "Failed to retry job"}, status_code=500)
+
+
+# --------------------------------------------------------------------------
+# Hierarchical Summary Handlers (Stage 6B)
+# --------------------------------------------------------------------------
+
+async def get_or_generate_summary_handler(request: Request) -> JSONResponse:
+    """Handle GET /memories/summaries/{level}/{target_id} - Get or generate summary."""
+    level_str = request.path_params.get("level")
+    target_id = request.path_params.get("target_id")
+
+    try:
+        level = SummaryLevel(level_str)
+    except ValueError:
+        return JSONResponse({"error": f"Invalid summary level '{level_str}'"}, status_code=400)
+
+    # Check if existing
+    summary = db.get_summary(level, target_id)
+    if not summary:
+        # Generate on demand
+        if level == SummaryLevel.CONVERSATION:
+            summary = summarizer.generate_conversation_summary(target_id)
+        elif level == SummaryLevel.USER_CONTEXT:
+            summary = summarizer.generate_user_context_summary()
+
+    if not summary:
+        return JSONResponse({"error": "Summary not found or could not be generated"}, status_code=404)
+
+    return JSONResponse(_summary_to_dict(summary), status_code=200)
+
+
+async def list_summaries_handler(request: Request) -> JSONResponse:
+    """Handle GET /memories/summaries - List stored summaries."""
+    level_str = request.query_params.get("level")
+    level = SummaryLevel(level_str) if level_str else None
+    summaries = db.list_summaries(level=level)
+    return JSONResponse([_summary_to_dict(s) for s in summaries], status_code=200)
+
 

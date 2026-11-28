@@ -230,11 +230,29 @@ curl -X PATCH http://127.0.0.1:8000/memories/<memory_id> \
     "correction_notes": "Clarified during Python discussion"
   }'
 
-# Soft-delete a memory (archives by default)
+# Soft-delete a memory
 curl -X DELETE http://127.0.0.1:8000/memories/<memory_id>
+
+# Archive a memory
+curl -X POST http://127.0.0.1:8000/memories/<memory_id>/archive
 
 # Hard-delete a memory
 curl -X DELETE "http://127.0.0.1:8000/memories/<memory_id>?hard=true"
+
+# Search memories (keyword / branch isolated)
+curl -X GET "http://127.0.0.1:8000/memories/search?q=python"
+
+# List durable extraction jobs
+curl -X GET http://127.0.0.1:8000/memories/jobs
+
+# Retry a failed extraction job
+curl -X POST http://127.0.0.1:8000/memories/jobs/<job_id>/retry
+
+# Get or generate a conversation summary
+curl -X GET http://127.0.0.1:8000/memories/summaries/conversation/<conv_id>
+
+# Get or generate the user context summary
+curl -X GET http://127.0.0.1:8000/memories/summaries/user_context/user
 
 # Link two memories with a typed relationship
 curl -X POST http://127.0.0.1:8000/memories/relationships \
@@ -252,5 +270,33 @@ curl -X GET "http://127.0.0.1:8000/memories/relationships?memory_id=<mem1_id>"
 # Delete relationship
 curl -X DELETE http://127.0.0.1:8000/memories/relationships/<rel_id>
 ```
+
+---
+
+## Memory Extraction, Retrieval & Summaries (Stage 6B)
+
+Stage 6B adds:
+1. **Model-Independent Extractor Pipeline (`app/memory/extractor.py`):**
+   - Pluggable `ExtractionModelAdapter` interface.
+   - Constrained JSON generation via `GemmaExtractionAdapter`.
+   - Filters out casual greetings, conversational filler, and sensitive information.
+   - Enforces epistemic accuracy (reflective observations must be inferred).
+2. **Durable Job Queue (`app/memory/processor.py`):**
+   - SQLite-backed `extraction_jobs` with states (`pending`, `processing`, `completed`, `failed`).
+   - Crash recovery (`recover_stale_jobs`) resets stuck jobs on startup.
+   - Retry limits and error recording prevent infinite failure loops.
+   - Asynchronous execution preserves responsive chat turns.
+3. **Deduplication & Conflict Detection (`app/memory/matcher.py`):**
+   - Token overlap matching prevents duplicate active memories.
+   - Contradiction detection links opposing facts with `CONTRADICTS` relationships instead of silent overwrites.
+   - Atomic superseding replaces outdated facts when confirmed by the user.
+4. **Context-Aware Retrieval & Branch Isolation (`app/memory/retrieval.py`):**
+   - Retrieves active memories matching message keywords.
+   - Strictly enforces branch isolation: branch conversations can access shared + their own branch memories; shared conversations can never see branch-isolated memories.
+   - Injects bounded memory context into LLM prompts without allowing memory content to hijack system persona.
+5. **Hierarchical Summaries (`app/memory/summarizer.py`):**
+   - Three levels: Conversation sessions, user context overview, and projects/topics.
+   - Stored in `summaries` table with source references to raw messages and memories.
+
 
 

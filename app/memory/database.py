@@ -14,12 +14,16 @@ import uuid
 
 from app.memory.models import (
     EpistemicStatus,
+    ExtractionJob,
+    JobStatus,
     Memory,
     MemoryCategory,
     MemoryRelationship,
     MemoryScope,
     MemoryStatus,
     RelationshipType,
+    Summary,
+    SummaryLevel,
     utc_now_iso,
 )
 
@@ -127,6 +131,14 @@ class Database:
             if current_version < 2:
                 self._migrate_to_v2(conn)
 
+            # 3. Check and apply Migration to Version 3: Extraction Jobs & Summaries
+            cursor = conn.execute("SELECT MAX(version) as max_v FROM schema_version;")
+            row = cursor.fetchone()
+            current_version = row["max_v"] if row and row["max_v"] is not None else 2
+
+            if current_version < 3:
+                self._migrate_to_v3(conn)
+
     def _migrate_to_v2(self, conn: sqlite3.Connection) -> None:
         """Apply schema version 2: Memories and Memory Relationships."""
         conn.execute(
@@ -185,6 +197,53 @@ class Database:
             "INSERT INTO schema_version (version, applied_at) VALUES (2, ?);",
             (utc_now_iso(),),
         )
+
+    def _migrate_to_v3(self, conn: sqlite3.Connection) -> None:
+        """Apply schema version 3: Extraction Jobs and Summaries."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS extraction_jobs (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+                UNIQUE (conversation_id, message_id)
+            );
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS summaries (
+                id TEXT PRIMARY KEY,
+                level TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source_references TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (level, target_id)
+            );
+            """
+        )
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON extraction_jobs(status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_conv ON extraction_jobs(conversation_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_summaries_level ON summaries(level, target_id);")
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (3, ?);",
+            (utc_now_iso(),),
+        )
+
 
     # --------------------------------------------------------------------------
     # Conversation & Message Operations
@@ -556,11 +615,21 @@ class Database:
 
         return new_memory
 
+    def archive_memory(self, memory_id: str) -> bool:
+        """Archive a memory (retained for history, marked as archived, not deleted)."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?;",
+                (now, memory_id),
+            )
+            return cursor.rowcount > 0
+
     def delete_memory(self, memory_id: str, hard_delete: bool = False) -> bool:
         """Delete a memory.
 
-        If hard_delete=False (default), marks status='deleted' preserving history.
-        If hard_delete=True, removes record and cascades related memory_relationships.
+        If hard_delete=False (default), marks status='deleted' preserving record for tombstone/audit.
+        If hard_delete=True, completely removes record and cascades related memory_relationships.
         """
         with self.get_connection() as conn:
             if hard_delete:
@@ -635,8 +704,262 @@ class Database:
             return cursor.rowcount > 0
 
     # --------------------------------------------------------------------------
+    # Extraction Job Operations (Stage 6B)
+    # --------------------------------------------------------------------------
+
+    def enqueue_extraction_job(self, conversation_id: str, message_id: str) -> ExtractionJob:
+        """Enqueue an extraction job. Idempotent: returns existing job if already queued."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            # Check existing
+            row = conn.execute(
+                "SELECT * FROM extraction_jobs WHERE conversation_id = ? AND message_id = ?;",
+                (conversation_id, message_id),
+            ).fetchone()
+            if row:
+                return self._row_to_job(row)
+
+            job_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO extraction_jobs (
+                    id, conversation_id, message_id, status, retry_count, max_retries,
+                    error_message, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, 'pending', 0, 3, NULL, ?, ?, NULL);
+                """,
+                (job_id, conversation_id, message_id, now, now),
+            )
+            return ExtractionJob(
+                id=job_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                status=JobStatus.PENDING,
+                retry_count=0,
+                max_retries=3,
+                created_at=now,
+                updated_at=now,
+            )
+
+    def get_extraction_job(self, job_id: str) -> Optional[ExtractionJob]:
+        """Fetch job by ID."""
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM extraction_jobs WHERE id = ?;", (job_id,)).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def list_extraction_jobs(
+        self,
+        status: Optional[JobStatus] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[ExtractionJob]:
+        """List extraction jobs filtered by status or conversation."""
+        query = "SELECT * FROM extraction_jobs WHERE 1=1"
+        params: List[Any] = []
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status.value if isinstance(status, JobStatus) else status)
+        if conversation_id is not None:
+            query += " AND conversation_id = ?"
+            params.append(conversation_id)
+        query += " ORDER BY created_at ASC LIMIT ?;"
+        params.append(limit)
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    def claim_next_pending_job(self) -> Optional[ExtractionJob]:
+        """Atomically claim the oldest pending job for processing."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM extraction_jobs
+                WHERE status = 'pending' AND retry_count < max_retries
+                ORDER BY created_at ASC
+                LIMIT 1;
+                """
+            ).fetchone()
+            if not row:
+                return None
+
+            job_id = row["id"]
+            conn.execute(
+                "UPDATE extraction_jobs SET status = 'processing', updated_at = ? WHERE id = ?;",
+                (now, job_id),
+            )
+            claimed = conn.execute("SELECT * FROM extraction_jobs WHERE id = ?;", (job_id,)).fetchone()
+            return self._row_to_job(claimed) if claimed else None
+
+    def recover_stale_jobs(self, timeout_seconds: float = 300.0) -> int:
+        """Reset stuck 'processing' jobs back to 'pending' after a server crash/restart."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            # Any processing job on fresh startup or beyond timeout is reverted to pending
+            cursor = conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET status = 'pending', updated_at = ?
+                WHERE status = 'processing';
+                """,
+                (now,),
+            )
+            return cursor.rowcount
+
+    def update_job_status(
+        self,
+        job_id: str,
+        status: JobStatus,
+        error_message: Optional[str] = None,
+        increment_retry: bool = False,
+    ) -> bool:
+        """Update job execution state."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            completed_at = now if status == JobStatus.COMPLETED else None
+            sql = """
+                UPDATE extraction_jobs
+                SET status = ?, error_message = ?, updated_at = ?,
+                    completed_at = COALESCE(?, completed_at),
+                    retry_count = retry_count + ?
+                WHERE id = ?;
+            """
+            cursor = conn.execute(
+                sql,
+                (
+                    status.value if isinstance(status, JobStatus) else status,
+                    error_message,
+                    now,
+                    completed_at,
+                    1 if increment_retry else 0,
+                    job_id,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def retry_failed_job(self, job_id: str) -> bool:
+        """Reset a failed job to pending so it can be re-run."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET status = 'pending', error_message = NULL, updated_at = ?
+                WHERE id = ?;
+                """,
+                (now, job_id),
+            )
+            return cursor.rowcount > 0
+
+    # --------------------------------------------------------------------------
+    # Hierarchical Summary Operations (Stage 6B)
+    # --------------------------------------------------------------------------
+
+    def save_summary(
+        self,
+        level: SummaryLevel,
+        target_id: str,
+        content: str,
+        source_references: Optional[List[str]] = None,
+    ) -> Summary:
+        """Save or update a hierarchical summary for a given level and target."""
+        import json
+        now = utc_now_iso()
+        refs_json = json.dumps(source_references or [])
+        level_val = level.value if isinstance(level, SummaryLevel) else level
+
+        with self.get_connection() as conn:
+            # Check existing
+            row = conn.execute(
+                "SELECT id FROM summaries WHERE level = ? AND target_id = ?;",
+                (level_val, target_id),
+            ).fetchone()
+
+            if row:
+                summary_id = row["id"]
+                conn.execute(
+                    """
+                    UPDATE summaries
+                    SET content = ?, source_references = ?, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (content, refs_json, now, summary_id),
+                )
+            else:
+                summary_id = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO summaries (id, level, target_id, content, source_references, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (summary_id, level_val, target_id, content, refs_json, now, now),
+                )
+
+            saved = conn.execute("SELECT * FROM summaries WHERE id = ?;", (summary_id,)).fetchone()
+            return self._row_to_summary(saved)
+
+    def get_summary(self, level: SummaryLevel, target_id: str) -> Optional[Summary]:
+        """Fetch summary for level and target."""
+        level_val = level.value if isinstance(level, SummaryLevel) else level
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM summaries WHERE level = ? AND target_id = ?;",
+                (level_val, target_id),
+            ).fetchone()
+            return self._row_to_summary(row) if row else None
+
+    def list_summaries(self, level: Optional[SummaryLevel] = None) -> List[Summary]:
+        """List summaries, optionally filtered by level."""
+        query = "SELECT * FROM summaries WHERE 1=1"
+        params: List[Any] = []
+        if level is not None:
+            query += " AND level = ?"
+            params.append(level.value if isinstance(level, SummaryLevel) else level)
+        query += " ORDER BY updated_at DESC;"
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._row_to_summary(r) for r in rows]
+
+    # --------------------------------------------------------------------------
     # Internal Helpers
     # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> ExtractionJob:
+        """Map a sqlite3.Row into an ExtractionJob domain model."""
+        return ExtractionJob(
+            id=row["id"],
+            conversation_id=row["conversation_id"],
+            message_id=row["message_id"],
+            status=JobStatus(row["status"]),
+            retry_count=row["retry_count"],
+            max_retries=row["max_retries"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            completed_at=row["completed_at"],
+        )
+
+    @staticmethod
+    def _row_to_summary(row: sqlite3.Row) -> Summary:
+        """Map a sqlite3.Row into a Summary domain model."""
+        import json
+        refs = []
+        try:
+            refs = json.loads(row["source_references"])
+        except Exception:
+            refs = []
+        return Summary(
+            id=row["id"],
+            level=SummaryLevel(row["level"]),
+            target_id=row["target_id"],
+            content=row["content"],
+            source_references=refs,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> Memory:
