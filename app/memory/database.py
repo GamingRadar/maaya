@@ -1,7 +1,7 @@
-"""SQLite Database repository for persistent conversations and messages.
+"""SQLite Database repository for persistent conversations, messages, and memories.
 
-Provides safe connection management, schema initialization, and transactional
-operations for conversations and turns.
+Provides safe connection management, schema initialization and migrations, and
+transactional operations.
 """
 
 from dataclasses import dataclass
@@ -12,10 +12,16 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 import uuid
 
-
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO 8601 format."""
-    return datetime.now(timezone.utc).isoformat()
+from app.memory.models import (
+    EpistemicStatus,
+    Memory,
+    MemoryCategory,
+    MemoryRelationship,
+    MemoryScope,
+    MemoryStatus,
+    RelationshipType,
+    utc_now_iso,
+)
 
 
 @dataclass
@@ -38,7 +44,7 @@ class Message:
 
 
 class Database:
-    """Encapsulates SQLite access for conversations and messages."""
+    """Encapsulates SQLite access for conversations, messages, and model-independent memories."""
 
     def __init__(self, db_path: str):
         self.db_path = Path(db_path)
@@ -60,8 +66,9 @@ class Database:
         return conn
 
     def init_db(self) -> None:
-        """Initialize database tables, schema version, and indexes."""
+        """Initialize database tables, apply migrations, and build indexes."""
         with self.get_connection() as conn:
+            # 1. Base tables
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_version (
@@ -104,13 +111,84 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at ASC);"
             )
 
-            # Record initial schema version
+            # Record initial schema version 1 if not present
             cursor = conn.execute("SELECT version FROM schema_version WHERE version = 1;")
             if not cursor.fetchone():
                 conn.execute(
                     "INSERT INTO schema_version (version, applied_at) VALUES (1, ?);",
                     (utc_now_iso(),),
                 )
+
+            # 2. Check and apply Migration to Version 2: Memory Tables
+            cursor = conn.execute("SELECT MAX(version) as max_v FROM schema_version;")
+            row = cursor.fetchone()
+            current_version = row["max_v"] if row and row["max_v"] is not None else 1
+
+            if current_version < 2:
+                self._migrate_to_v2(conn)
+
+    def _migrate_to_v2(self, conn: sqlite3.Connection) -> None:
+        """Apply schema version 2: Memories and Memory Relationships."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                category TEXT NOT NULL,
+                epistemic_status TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                scope TEXT NOT NULL DEFAULT 'shared',
+                branch_id TEXT,
+                confidence REAL,
+                source_conversation_id TEXT,
+                source_message_id TEXT,
+                source_description TEXT,
+                event_timestamp TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                superseded_by TEXT,
+                correction_notes TEXT,
+                timezone_offset TEXT,
+                FOREIGN KEY (source_conversation_id) REFERENCES conversations(id) ON DELETE SET NULL,
+                FOREIGN KEY (source_message_id) REFERENCES messages(id) ON DELETE SET NULL,
+                FOREIGN KEY (superseded_by) REFERENCES memories(id) ON DELETE SET NULL
+            );
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_relationships (
+                id TEXT PRIMARY KEY,
+                source_memory_id TEXT NOT NULL,
+                target_memory_id TEXT NOT NULL,
+                relationship_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (source_memory_id) REFERENCES memories(id) ON DELETE CASCADE,
+                FOREIGN KEY (target_memory_id) REFERENCES memories(id) ON DELETE CASCADE,
+                UNIQUE (source_memory_id, target_memory_id, relationship_type)
+            );
+            """
+        )
+
+        # Indexes for efficient memory retrieval and relationship lookups
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, branch_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_source_conv ON memories(source_conversation_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_source_msg ON memories(source_message_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rel_source ON memory_relationships(source_memory_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rel_target ON memory_relationships(target_memory_id);")
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (2, ?);",
+            (utc_now_iso(),),
+        )
+
+    # --------------------------------------------------------------------------
+    # Conversation & Message Operations
+    # --------------------------------------------------------------------------
 
     def create_conversation(self, title: str = "New Conversation", conv_id: Optional[str] = None) -> Conversation:
         """Create a new conversation record."""
@@ -261,3 +339,324 @@ class Database:
                 )
                 for row in rows
             ]
+
+    # --------------------------------------------------------------------------
+    # Model-Independent Memory Operations (Stage 6A)
+    # --------------------------------------------------------------------------
+
+    def create_memory(self, memory: Memory) -> Memory:
+        """Insert a new memory record."""
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO memories (
+                    id, content, category, epistemic_status, status, scope,
+                    branch_id, confidence, source_conversation_id, source_message_id,
+                    source_description, event_timestamp, created_at, updated_at,
+                    superseded_by, correction_notes, timezone_offset
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    memory.id,
+                    memory.content,
+                    memory.category.value,
+                    memory.epistemic_status.value,
+                    memory.status.value,
+                    memory.scope.value,
+                    memory.branch_id,
+                    memory.confidence,
+                    memory.source_conversation_id,
+                    memory.source_message_id,
+                    memory.source_description,
+                    memory.event_timestamp,
+                    memory.created_at,
+                    memory.updated_at,
+                    memory.superseded_by,
+                    memory.correction_notes,
+                    memory.timezone_offset,
+                ),
+            )
+        return memory
+
+    def get_memory(self, memory_id: str) -> Optional[Memory]:
+        """Retrieve a single memory by ID."""
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM memories WHERE id = ?;", (memory_id,)).fetchone()
+            if not row:
+                return None
+            return self._row_to_memory(row)
+
+    def list_memories(
+        self,
+        category: Optional[MemoryCategory] = None,
+        status: Optional[MemoryStatus] = None,
+        scope: Optional[MemoryScope] = None,
+        branch_id: Optional[str] = None,
+        source_conversation_id: Optional[str] = None,
+        source_message_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Memory]:
+        """List memories filtered by category, status, scope, branch, or provenance."""
+        query = "SELECT * FROM memories WHERE 1=1"
+        params: List[Any] = []
+
+        if category is not None:
+            query += " AND category = ?"
+            params.append(category.value if isinstance(category, MemoryCategory) else category)
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status.value if isinstance(status, MemoryStatus) else status)
+        if scope is not None:
+            query += " AND scope = ?"
+            params.append(scope.value if isinstance(scope, MemoryScope) else scope)
+        if branch_id is not None:
+            query += " AND branch_id = ?"
+            params.append(branch_id)
+        if source_conversation_id is not None:
+            query += " AND source_conversation_id = ?"
+            params.append(source_conversation_id)
+        if source_message_id is not None:
+            query += " AND source_message_id = ?"
+            params.append(source_message_id)
+
+        query += " ORDER BY created_at DESC LIMIT ?;"
+        params.append(limit)
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._row_to_memory(r) for r in rows]
+
+    def update_memory(
+        self,
+        memory_id: str,
+        content: Optional[str] = None,
+        epistemic_status: Optional[EpistemicStatus] = None,
+        status: Optional[MemoryStatus] = None,
+        confidence: Optional[float] = None,
+        correction_notes: Optional[str] = None,
+        scope: Optional[MemoryScope] = None,
+        branch_id: Optional[str] = None,
+    ) -> Optional[Memory]:
+        """Update or correct memory fields while preserving updated_at timestamp."""
+        existing = self.get_memory(memory_id)
+        if not existing:
+            return None
+
+        # Build dynamic update
+        updates: List[str] = []
+        params: List[Any] = []
+
+        if content is not None:
+            updates.append("content = ?")
+            params.append(content)
+        if epistemic_status is not None:
+            val = epistemic_status.value if isinstance(epistemic_status, EpistemicStatus) else epistemic_status
+            updates.append("epistemic_status = ?")
+            params.append(val)
+        if status is not None:
+            val = status.value if isinstance(status, MemoryStatus) else status
+            updates.append("status = ?")
+            params.append(val)
+        if confidence is not None:
+            if not (0.0 <= float(confidence) <= 1.0):
+                raise ValueError("Confidence must be between 0.0 and 1.0")
+            updates.append("confidence = ?")
+            params.append(float(confidence))
+        if correction_notes is not None:
+            updates.append("correction_notes = ?")
+            params.append(correction_notes)
+        if scope is not None:
+            val = scope.value if isinstance(scope, MemoryScope) else scope
+            updates.append("scope = ?")
+            params.append(val)
+        if branch_id is not None:
+            updates.append("branch_id = ?")
+            params.append(branch_id)
+
+        now = utc_now_iso()
+        updates.append("updated_at = ?")
+        params.append(now)
+
+        params.append(memory_id)
+
+        with self.get_connection() as conn:
+            conn.execute(f"UPDATE memories SET {', '.join(updates)} WHERE id = ?;", params)
+
+        return self.get_memory(memory_id)
+
+    def supersede_memory(
+        self,
+        old_memory_id: str,
+        new_memory: Memory,
+        reason: Optional[str] = None,
+    ) -> Optional[Memory]:
+        """Supersede an older memory with a newer one in a single atomic transaction.
+
+        Marks old memory as superseded, links superseded_by, records correction notes,
+        and creates an explicit SUPERSEDES relationship.
+        """
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            # Check old memory exists
+            old_row = conn.execute("SELECT id FROM memories WHERE id = ?;", (old_memory_id,)).fetchone()
+            if not old_row:
+                return None
+
+            # 1. Insert new memory
+            conn.execute(
+                """
+                INSERT INTO memories (
+                    id, content, category, epistemic_status, status, scope,
+                    branch_id, confidence, source_conversation_id, source_message_id,
+                    source_description, event_timestamp, created_at, updated_at,
+                    superseded_by, correction_notes, timezone_offset
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    new_memory.id,
+                    new_memory.content,
+                    new_memory.category.value,
+                    new_memory.epistemic_status.value,
+                    new_memory.status.value,
+                    new_memory.scope.value,
+                    new_memory.branch_id,
+                    new_memory.confidence,
+                    new_memory.source_conversation_id,
+                    new_memory.source_message_id,
+                    new_memory.source_description,
+                    new_memory.event_timestamp,
+                    new_memory.created_at,
+                    new_memory.updated_at,
+                    new_memory.superseded_by,
+                    new_memory.correction_notes,
+                    new_memory.timezone_offset,
+                ),
+            )
+
+            # 2. Update old memory
+            notes = f"Superseded by {new_memory.id}" + (f": {reason}" if reason else "")
+            conn.execute(
+                """
+                UPDATE memories
+                SET status = 'superseded', superseded_by = ?, correction_notes = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (new_memory.id, notes, now, old_memory_id),
+            )
+
+            # 3. Insert SUPERSEDES relationship
+            rel_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO memory_relationships (id, source_memory_id, target_memory_id, relationship_type, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (rel_id, new_memory.id, old_memory_id, RelationshipType.SUPERSEDES.value, now),
+            )
+
+        return new_memory
+
+    def delete_memory(self, memory_id: str, hard_delete: bool = False) -> bool:
+        """Delete a memory.
+
+        If hard_delete=False (default), marks status='deleted' preserving history.
+        If hard_delete=True, removes record and cascades related memory_relationships.
+        """
+        with self.get_connection() as conn:
+            if hard_delete:
+                cursor = conn.execute("DELETE FROM memories WHERE id = ?;", (memory_id,))
+                return cursor.rowcount > 0
+            else:
+                now = utc_now_iso()
+                cursor = conn.execute(
+                    "UPDATE memories SET status = 'deleted', updated_at = ? WHERE id = ?;",
+                    (now, memory_id),
+                )
+                return cursor.rowcount > 0
+
+    # --------------------------------------------------------------------------
+    # Memory Relationship Operations
+    # --------------------------------------------------------------------------
+
+    def create_relationship(self, relationship: MemoryRelationship) -> MemoryRelationship:
+        """Create a relationship link between two memories."""
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_relationships (id, source_memory_id, target_memory_id, relationship_type, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    relationship.id,
+                    relationship.source_memory_id,
+                    relationship.target_memory_id,
+                    relationship.relationship_type.value,
+                    relationship.created_at,
+                ),
+            )
+        return relationship
+
+    def list_relationships(
+        self,
+        memory_id: Optional[str] = None,
+        relationship_type: Optional[RelationshipType] = None,
+    ) -> List[MemoryRelationship]:
+        """List relationships for a specific memory (source or target) or filtered by type."""
+        query = "SELECT * FROM memory_relationships WHERE 1=1"
+        params: List[Any] = []
+
+        if memory_id is not None:
+            query += " AND (source_memory_id = ? OR target_memory_id = ?)"
+            params.extend([memory_id, memory_id])
+        if relationship_type is not None:
+            val = relationship_type.value if isinstance(relationship_type, RelationshipType) else relationship_type
+            query += " AND relationship_type = ?"
+            params.append(val)
+
+        query += " ORDER BY created_at ASC;"
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [
+                MemoryRelationship(
+                    id=r["id"],
+                    source_memory_id=r["source_memory_id"],
+                    target_memory_id=r["target_memory_id"],
+                    relationship_type=RelationshipType(r["relationship_type"]),
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ]
+
+    def delete_relationship(self, relationship_id: str) -> bool:
+        """Delete a relationship by ID."""
+        with self.get_connection() as conn:
+            cursor = conn.execute("DELETE FROM memory_relationships WHERE id = ?;", (relationship_id,))
+            return cursor.rowcount > 0
+
+    # --------------------------------------------------------------------------
+    # Internal Helpers
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_memory(row: sqlite3.Row) -> Memory:
+        """Map a sqlite3.Row into a Memory domain model."""
+        return Memory(
+            id=row["id"],
+            content=row["content"],
+            category=MemoryCategory(row["category"]),
+            epistemic_status=EpistemicStatus(row["epistemic_status"]),
+            status=MemoryStatus(row["status"]),
+            scope=MemoryScope(row["scope"]),
+            branch_id=row["branch_id"],
+            confidence=row["confidence"],
+            source_conversation_id=row["source_conversation_id"],
+            source_message_id=row["source_message_id"],
+            source_description=row["source_description"],
+            event_timestamp=row["event_timestamp"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            superseded_by=row["superseded_by"],
+            correction_notes=row["correction_notes"],
+            timezone_offset=row["timezone_offset"],
+        )

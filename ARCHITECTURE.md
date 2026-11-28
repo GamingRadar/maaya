@@ -78,15 +78,38 @@ MAAYA is an offline-first personal AI assistant and reflective thinking partner 
 - **Fault Tolerance:** Robust handling of timeouts, missing binaries, missing models, non-zero exits, and empty responses.
 - Handles parameter translation (context length, temperature, top-p, thread limits).
 
-### `app.memory` (Persistence & Knowledge Storage)
+### `app.memory` (Persistence & Model-Independent Knowledge Storage)
 - Encapsulates SQLite operations using Python standard library `sqlite3` (no heavy ORM overhead on mobile).
-- Connection management: connection-per-operation with WAL mode (`PRAGMA journal_mode = WAL`) and foreign key constraints enabled.
-- **Conversations & Messages:**
+- Connection management: connection-per-operation with WAL mode (`PRAGMA journal_mode = WAL`) and foreign key constraints enabled (`PRAGMA foreign_keys = ON`).
+- Automatic schema migration mechanism (`schema_version` table) enabling non-destructive upgrades across development phases.
+- **Conversations & Messages (Phase 5 - Schema v1):**
   - `conversations` table: stores conversation ID, title, `created_at`, `updated_at`.
   - `messages` table: stores message ID, `conversation_id`, `role`, `content`, `created_at`, `status`.
   - Messages cascade on conversation deletion.
   - Transactions are committed atomically immediately after writing user messages and assistant responses; transactions are never held open across model generation.
-- **Note on Scope:** Phase 5 provides full persistent conversation history. Long-term semantic memory / user-approved facts and vector indexing belong to later phases.
+- **Model-Independent Memory Architecture (Stage 6A - Schema v2):**
+  - Completely decouples knowledge, facts, and identity memories from the transient language model.
+  - Four distinct memory categories:
+    - `semantic`: Facts, domain concepts, preferences, world knowledge.
+    - `episodic`: Events, interactions, experiences with `event_timestamp`.
+    - `procedural`: Instructions, routines, habits, and workflows.
+    - `reflective`: Realizations, synthesized insights, and identity observations.
+  - **Epistemic Tracking & Provenance:**
+    - Epistemic status: `explicitly_stated`, `inferred`, `confirmed`, `corrected`.
+    - Confidence: Validated float between `0.0` and `1.0` (or `None`).
+    - Source links: `source_conversation_id`, `source_message_id`, `source_description`.
+  - **Lifecycle & Auditing:**
+    - Status: `active`, `archived`, `superseded`, `deleted`.
+    - Superseding: Atomic pointer `superseded_by` with `correction_notes`.
+    - Temporal audit: `created_at`, `updated_at`, `timezone_offset`.
+  - **Branch Isolation:**
+    - `scope`: `shared` (global cross-conversation memory) vs `branch` (isolated sandbox memory).
+    - `branch_id`: Unique identifier for isolated branches/experiments.
+  - **Memory Relationships (`memory_relationships` table):**
+    - Directed links between memories: `supersedes`, `supports`, `contradicts`, `relates_to`, `part_of`, `caused_by`.
+    - Enforces non-self-referencing and unique `(source_memory_id, target_memory_id, relationship_type)`.
+    - Cascading deletion when either referenced memory is hard-deleted.
+- **Note on Future Scope:** Stage 6A establishes the foundational data architecture, domain models, and RESTful APIs. Automatic memory extraction via LLM, embeddings, vector indexing, and UI graph visualization belong to later stages.
 
 ### `app.projects` (Idea Vault & Planning)
 - Manages discrete user projects, goals, decisions, and related tasks.

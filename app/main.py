@@ -13,6 +13,16 @@ from app.api.conversations import (
     get_conversation_handler,
     list_conversations_handler,
 )
+from app.api.memory import (
+    create_memory_handler,
+    create_relationship_handler,
+    delete_memory_handler,
+    delete_relationship_handler,
+    get_memory_handler,
+    list_memories_handler,
+    list_relationships_handler,
+    update_memory_handler,
+)
 from app.config import settings
 
 # Base directory paths
@@ -47,6 +57,14 @@ routes = [
     Route("/conversations", endpoint=list_conversations_handler, methods=["GET"]),
     Route("/conversations/{conversation_id}", endpoint=get_conversation_handler, methods=["GET"]),
     Route("/conversations/{conversation_id}", endpoint=delete_conversation_handler, methods=["DELETE"]),
+    Route("/memories", endpoint=create_memory_handler, methods=["POST"]),
+    Route("/memories", endpoint=list_memories_handler, methods=["GET"]),
+    Route("/memories/relationships", endpoint=create_relationship_handler, methods=["POST"]),
+    Route("/memories/relationships", endpoint=list_relationships_handler, methods=["GET"]),
+    Route("/memories/relationships/{relationship_id}", endpoint=delete_relationship_handler, methods=["DELETE"]),
+    Route("/memories/{memory_id}", endpoint=get_memory_handler, methods=["GET"]),
+    Route("/memories/{memory_id}", endpoint=update_memory_handler, methods=["PATCH"]),
+    Route("/memories/{memory_id}", endpoint=delete_memory_handler, methods=["DELETE"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 

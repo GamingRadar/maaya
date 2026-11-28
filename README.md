@@ -183,3 +183,74 @@ curl -X GET http://127.0.0.1:8000/conversations/<conv_id>
 curl -X DELETE http://127.0.0.1:8000/conversations/<conv_id>
 ```
 
+---
+
+## Memory Subsystem (Stage 6A)
+
+MAAYA's memory foundation is **model-independent**: memories, knowledge, reflections, and procedures are stored in SQLite independently of the LLM inference engine.
+
+### Memory Categories
+- **`semantic`**: Facts, user preferences, domain knowledge, world understanding.
+- **`episodic`**: Experiences, interactions, events with timestamps.
+- **`procedural`**: Habits, workflows, step-by-step instructions.
+- **`reflective`**: Thoughts, realizations, identity insights, synthesized observations.
+
+### Epistemic Status & Provenance
+- Statuses: `explicitly_stated` (stated by user), `inferred` (deduced by MAAYA), `confirmed` (verified with user), `corrected` (user updated/overwrote).
+- Optional confidence rating: float from `0.0` to `1.0`.
+- Provenance tracking: `source_conversation_id`, `source_message_id`, `source_description`.
+- Branch isolation: `scope` (`shared` vs `branch`) and `branch_id`.
+
+### Memory REST API Endpoints
+
+```bash
+# Create a memory
+curl -X POST http://127.0.0.1:8000/memories \
+  -H "Content-Type: application/json" \
+  -d '{
+    "category": "semantic",
+    "content": "User prefers concise answers",
+    "confidence": 0.95,
+    "epistemic_status": "explicitly_stated"
+  }'
+
+# List memories with optional filtering
+curl -X GET "http://127.0.0.1:8000/memories?category=semantic&status=active"
+
+# Retrieve a single memory
+curl -X GET http://127.0.0.1:8000/memories/<memory_id>
+
+# Update / correct a memory
+curl -X PATCH http://127.0.0.1:8000/memories/<memory_id> \
+  -H "Content-Type: application/json" \
+  -d '{
+    "content": "User prefers concise, code-first answers",
+    "confidence": 0.98,
+    "epistemic_status": "confirmed",
+    "correction_notes": "Clarified during Python discussion"
+  }'
+
+# Soft-delete a memory (archives by default)
+curl -X DELETE http://127.0.0.1:8000/memories/<memory_id>
+
+# Hard-delete a memory
+curl -X DELETE "http://127.0.0.1:8000/memories/<memory_id>?hard=true"
+
+# Link two memories with a typed relationship
+curl -X POST http://127.0.0.1:8000/memories/relationships \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_memory_id": "<mem1_id>",
+    "target_memory_id": "<mem2_id>",
+    "relationship_type": "supports",
+    "description": "Explains user workflow preference"
+  }'
+
+# List relationships
+curl -X GET "http://127.0.0.1:8000/memories/relationships?memory_id=<mem1_id>"
+
+# Delete relationship
+curl -X DELETE http://127.0.0.1:8000/memories/relationships/<rel_id>
+```
+
+
