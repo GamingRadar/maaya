@@ -23,6 +23,8 @@ issues on Windows where the subprocess mock hangs under anyio's runner.
 """
 
 import asyncio
+import os
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -338,6 +340,8 @@ class TestPromptFitsInBudget:
                 args = mock_exec.call_args[0]
                 c_idx = list(args).index("-c")
                 assert args[c_idx + 1] == "2048"
+                assert "-f" in args
+                assert "-p" not in args
 
 
 # =============================================================================
@@ -654,3 +658,223 @@ class TestRegressionGuard:
         assert hasattr(result, "estimated_tokens")
         assert hasattr(result, "history_turns_included")
         assert hasattr(result, "history_turns_dropped")
+
+
+# =============================================================================
+# 16. Prompt File Transport (-f) & Temporary File Lifecycle Tests
+# =============================================================================
+
+class TestPromptFileTransportLifecycle:
+
+    def test_cmd_uses_dash_f_and_not_dash_p(self, tmp_path):
+        """Verify command uses -f <file> and does not pass prompt with -p."""
+        test_engine = _make_engine(tmp_path)
+        proc = _make_success_process(b"Hello response\n")
+        captured_cmd = []
+
+        async def mock_exec(*args, **kwargs):
+            captured_cmd.extend(args)
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                res = _run(test_engine.generate("Hello"))
+                assert res.text == "Hello response"
+                assert "-f" in captured_cmd
+                assert "-p" not in captured_cmd
+
+    def test_prompt_file_contains_exact_prompt_with_newlines_and_unicode(self, tmp_path):
+        """Verify prompt file contains exact prompt with 33 lines, newlines, and unicode."""
+        test_engine = _make_engine(tmp_path)
+        proc = _make_success_process(b"Hello response\n")
+        captured_content = None
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal captured_content
+            # Locate -f argument
+            f_idx = list(args).index("-f")
+            file_path = args[f_idx + 1]
+            assert os.path.isfile(file_path), "Prompt file must exist when subprocess is spawned"
+            with open(file_path, "r", encoding="utf-8") as f:
+                captured_content = f.read()
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                _run(test_engine.generate(
+                    "Hi Maaya, how are you?",
+                    system_prompt="Test system prompt with em-dash — and newline\nSecond line.",
+                ))
+
+        assert captured_content is not None
+        assert "—" in captured_content
+        assert "\nSecond line." in captured_content
+        assert "<start_of_turn>user\nHi Maaya, how are you?<end_of_turn>" in captured_content
+        assert captured_content.endswith("<start_of_turn>model\n")
+
+    def test_prompt_file_exists_while_subprocess_running(self, tmp_path):
+        """Verify prompt file exists on disk during process execution."""
+        test_engine = _make_engine(tmp_path)
+        proc = _make_success_process(b"Response text\n")
+        file_existed_during_exec = False
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal file_existed_during_exec
+            f_idx = list(args).index("-f")
+            path = args[f_idx + 1]
+            file_existed_during_exec = os.path.exists(path)
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                _run(test_engine.generate("Hello"))
+
+        assert file_existed_during_exec is True
+
+    def test_successful_inference_removes_prompt_file(self, tmp_path):
+        """Verify temporary file is removed after successful inference."""
+        test_engine = _make_engine(tmp_path)
+        proc = _make_success_process(b"Response text\n")
+        prompt_file_path = None
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal prompt_file_path
+            f_idx = list(args).index("-f")
+            prompt_file_path = args[f_idx + 1]
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                _run(test_engine.generate("Hello"))
+
+        assert prompt_file_path is not None
+        assert not os.path.exists(prompt_file_path), "Prompt file must be unlinked after inference"
+
+    def test_non_zero_exit_removes_prompt_file(self, tmp_path):
+        """Verify temporary file is removed when subprocess exits with non-zero code."""
+        test_engine = _make_engine(tmp_path)
+        proc = AsyncMock()
+        proc.returncode = 1
+        proc.communicate = AsyncMock(return_value=(b"", b"Error: failed"))
+        prompt_file_path = None
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal prompt_file_path
+            f_idx = list(args).index("-f")
+            prompt_file_path = args[f_idx + 1]
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                with pytest.raises(ProcessExecutionError):
+                    _run(test_engine.generate("Hello"))
+
+        assert prompt_file_path is not None
+        assert not os.path.exists(prompt_file_path), "Prompt file must be unlinked on process failure"
+
+    def test_subprocess_creation_failure_removes_prompt_file(self, tmp_path):
+        """Verify temporary file is cleaned up if create_subprocess_exec raises."""
+        test_engine = _make_engine(tmp_path)
+        prompt_file_path = None
+
+        # Hook into NamedTemporaryFile to capture the path
+        orig_named_temp = tempfile.NamedTemporaryFile
+
+        def hook_tempfile(*args, **kwargs):
+            nonlocal prompt_file_path
+            tf = orig_named_temp(*args, **kwargs)
+            prompt_file_path = tf.name
+            return tf
+
+        with patch("tempfile.NamedTemporaryFile", side_effect=hook_tempfile):
+            with patch("shutil.which", return_value="/mock/llama-cli"):
+                with patch("asyncio.create_subprocess_exec", side_effect=OSError("Exec failed")):
+                    with pytest.raises(ProcessExecutionError):
+                        _run(test_engine.generate("Hello"))
+
+        assert prompt_file_path is not None
+        assert not os.path.exists(prompt_file_path), "Prompt file must be unlinked if exec fails"
+
+    def test_timeout_removes_prompt_file_after_process_termination(self, tmp_path):
+        """Verify temporary file is removed on timeout and process is killed first."""
+        test_engine = _make_engine(tmp_path, timeout=0.01)
+        proc = AsyncMock()
+        proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError())
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(return_value=None)
+        prompt_file_path = None
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal prompt_file_path
+            f_idx = list(args).index("-f")
+            prompt_file_path = args[f_idx + 1]
+            return proc
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                from app.engine.exceptions import InferenceTimeoutError
+                with pytest.raises(InferenceTimeoutError):
+                    _run(test_engine.generate("Hello"))
+
+        proc.kill.assert_called_once()
+        assert prompt_file_path is not None
+        assert not os.path.exists(prompt_file_path), "Prompt file must be unlinked after timeout cleanup"
+
+    def test_cancellation_terminates_process_and_removes_prompt_file(self, tmp_path):
+        """Verify coroutine cancellation terminates child process and unlinks prompt file."""
+        test_engine = _make_engine(tmp_path)
+        proc = AsyncMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(return_value=None)
+        prompt_file_path = None
+
+        async def mock_exec(*args, **kwargs):
+            nonlocal prompt_file_path
+            f_idx = list(args).index("-f")
+            prompt_file_path = args[f_idx + 1]
+            return proc
+
+        async def cancel_caller():
+            task = asyncio.create_task(test_engine.generate("Hello"))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        proc.communicate = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                _run(cancel_caller())
+
+        proc.kill.assert_called_once()
+        assert prompt_file_path is not None
+        assert not os.path.exists(prompt_file_path), "Prompt file must be unlinked after cancellation"
+
+    def test_concurrent_requests_use_different_prompt_files(self, tmp_path):
+        """Verify simultaneous requests use distinct temporary files and don't collide."""
+        test_engine = _make_engine(tmp_path)
+        used_files = []
+
+        async def mock_exec(*args, **kwargs):
+            f_idx = list(args).index("-f")
+            used_files.append(args[f_idx + 1])
+            proc = AsyncMock()
+            proc.returncode = 0
+            proc.communicate = AsyncMock(return_value=(b"Response\n", b""))
+            return proc
+
+        async def run_concurrent():
+            t1 = test_engine.generate("Req 1")
+            t2 = test_engine.generate("Req 2")
+            return await asyncio.gather(t1, t2)
+
+        with patch("shutil.which", return_value="/mock/llama-cli"):
+            with patch("asyncio.create_subprocess_exec", side_effect=mock_exec):
+                res = _run(run_concurrent())
+                assert len(res) == 2
+
+        assert len(used_files) == 2
+        assert used_files[0] != used_files[1], "Concurrent calls must generate unique prompt files"
+        for p in used_files:
+            assert not os.path.exists(p), "All temporary files must be cleaned up"

@@ -186,6 +186,8 @@ async def test_engine_successful_execution(tmp_path):
             assert "-ngl" in args
             assert "0" in args
             assert "--no-warmup" in args
+            assert "-f" in args
+            assert "-p" not in args
 
 
 @pytest.mark.anyio

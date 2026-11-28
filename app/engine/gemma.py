@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -457,107 +458,154 @@ class GemmaEngine:
                 history=budget.history,
             )
 
-            # Invocation configuration:
-            # -st (--single-turn) guarantees non-interactive exit after one response
-            # --simple-io forces basic I/O so stdout stream is flushed and captured by pipes
-            # -p passes the formatted prompt
-            cmd = [
-                exe_path,
-                "-m", model_path,
-                "-c", str(self.inference_settings.context_size),
-                "-n", str(self.inference_settings.max_tokens),
-                "-t", str(self.inference_settings.threads),
-                "-ngl", "0",
-                "--no-warmup",
-                "-st",
-                "--simple-io",
-                "-p", prompt,
-            ]
-
-            logger.info(
-                "Executing inference: threads=%d, context_size=%d, estimated_prompt_tokens=%d",
-                self.inference_settings.threads,
-                self.inference_settings.context_size,
-                budget.estimated_tokens,
-            )
-
-            # 5. Spawn subprocess safely without shell=True
+            # 5. Write prompt to a unique temporary file for safe CLI transport (-f).
+            # Passing multi-line / multi-kilobyte prompts via CLI argument -p triggers
+            # argument truncation or premature line splitting in Termux llama-cli.
+            # Using a dedicated prompt file guarantees full byte-for-byte UTF-8 delivery.
+            prompt_file_path = None
+            process = None
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-            except Exception as e:
-                logger.error("Failed to spawn inference process: %s", type(e).__name__)
-                raise ProcessExecutionError("Failed to start inference process") from e
+                # Create temporary file in standard system / Termux temp directory
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    suffix=".txt",
+                    prefix="maaya_prompt_",
+                    delete=False,
+                ) as pf:
+                    pf.write(prompt)
+                    pf.flush()
+                    prompt_file_path = pf.name
 
-            # 6. Await process completion with configured timeout
-            try:
-                stdout_data, stderr_data = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=self.inference_settings.timeout,
+                # Invocation configuration:
+                # -st (--single-turn) guarantees non-interactive exit after one response
+                # --simple-io forces basic I/O so stdout stream is flushed and captured by pipes
+                # -f passes the prompt file path
+                cmd = [
+                    exe_path,
+                    "-m", model_path,
+                    "-c", str(self.inference_settings.context_size),
+                    "-n", str(self.inference_settings.max_tokens),
+                    "-t", str(self.inference_settings.threads),
+                    "-ngl", "0",
+                    "--no-warmup",
+                    "-st",
+                    "--simple-io",
+                    "-f", prompt_file_path,
+                ]
+
+                logger.info(
+                    "Executing inference: threads=%d, context_size=%d, estimated_prompt_tokens=%d",
+                    self.inference_settings.threads,
+                    self.inference_settings.context_size,
+                    budget.estimated_tokens,
                 )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Inference subprocess timed out after %s seconds; terminating process",
-                    self.inference_settings.timeout,
-                )
+
+                # 6. Spawn subprocess safely without shell=True
                 try:
-                    res = process.kill()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except ProcessLookupError:
-                    pass
+                    process = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
                 except Exception as e:
-                    logger.debug("Exception while killing timed out process: %s", e)
+                    logger.error("Failed to spawn inference process: %s", type(e).__name__)
+                    raise ProcessExecutionError("Failed to start inference process") from e
 
+                # 7. Await process completion with configured timeout
                 try:
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
-                except Exception as e:
-                    logger.debug("Exception waiting for timed out process cleanup: %s", e)
+                    stdout_data, stderr_data = await asyncio.wait_for(
+                        process.communicate(),
+                        timeout=self.inference_settings.timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Inference subprocess timed out after %s seconds; terminating process",
+                        self.inference_settings.timeout,
+                    )
+                    if process is not None:
+                        try:
+                            res = process.kill()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except ProcessLookupError:
+                            pass
+                        except Exception as e:
+                            logger.debug("Exception while killing timed out process: %s", e)
 
-                raise InferenceTimeoutError("Inference timed out")
+                        try:
+                            await asyncio.wait_for(process.wait(), timeout=5.0)
+                        except Exception as e:
+                            logger.debug("Exception waiting for timed out process cleanup: %s", e)
 
-            stdout_str = stdout_data.decode("utf-8", errors="replace")
-            stderr_str = stderr_data.decode("utf-8", errors="replace")
+                    raise InferenceTimeoutError("Inference timed out")
+                except asyncio.CancelledError:
+                    # Clean up child process if awaiting coroutine is cancelled
+                    logger.warning("Inference execution was cancelled; terminating subprocess")
+                    if process is not None:
+                        try:
+                            res = process.kill()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except ProcessLookupError:
+                            pass
+                        except Exception as e:
+                            logger.debug("Exception while killing cancelled process: %s", e)
+                        try:
+                            await asyncio.wait_for(process.wait(), timeout=5.0)
+                        except Exception:
+                            pass
+                    raise
 
-            # Diagnostic logging (safe metadata only)
-            logger.info(
-                "Subprocess finished: returncode=%d, stdout_len=%d, stderr_len=%d",
-                process.returncode,
-                len(stdout_str),
-                len(stderr_str),
-            )
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("stdout sample: %r", stdout_str[:80])
-                logger.debug("stderr sample: %r", stderr_str[:80])
+                stdout_str = stdout_data.decode("utf-8", errors="replace")
+                stderr_str = stderr_data.decode("utf-8", errors="replace")
 
-            # 7. Check exit code — non-zero always means failure
-            if process.returncode != 0:
-                logger.error(
-                    "Inference subprocess exited with code %d. Stderr snippet: %s",
-                    process.returncode,
-                    stderr_str[:120].strip(),
-                )
-                raise ProcessExecutionError("Inference process failed")
-
-            # 8. Extract the generated assistant response strictly from stdout.
-            #    --simple-io ensures stdout == assistant text; stderr == diagnostics.
-            #    extract_assistant_response() never returns echoed prompt/identity text.
-            cleaned_text = extract_assistant_response(stdout_str, prompt)
-
-            if not cleaned_text:
-                logger.warning(
-                    "Inference completed (code %d) but extracted text from stdout was empty "
-                    "or contained only echoed prompt. stdout_len=%d, stderr_len=%d",
+                # Diagnostic logging (safe metadata only)
+                logger.info(
+                    "Subprocess finished: returncode=%d, stdout_len=%d, stderr_len=%d",
                     process.returncode,
                     len(stdout_str),
                     len(stderr_str),
                 )
-                raise EmptyResponseError("Inference returned empty response")
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("stdout sample: %r", stdout_str[:80])
+                    logger.debug("stderr sample: %r", stderr_str[:80])
 
-            return GenerationResult(
-                text=cleaned_text,
-                model=self.inference_settings.model_name,
-            )
+                # 8. Check exit code — non-zero always means failure
+                if process.returncode != 0:
+                    logger.error(
+                        "Inference subprocess exited with code %d. Stderr snippet: %s",
+                        process.returncode,
+                        stderr_str[:120].strip(),
+                    )
+                    raise ProcessExecutionError("Inference process failed")
+
+                # 9. Extract the generated assistant response strictly from stdout.
+                #    --simple-io ensures stdout == assistant text; stderr == diagnostics.
+                #    extract_assistant_response() never returns echoed prompt/identity text.
+                cleaned_text = extract_assistant_response(stdout_str, prompt)
+
+                if not cleaned_text:
+                    logger.warning(
+                        "Inference completed (code %d) but extracted text from stdout was empty "
+                        "or contained only echoed prompt. stdout_len=%d, stderr_len=%d",
+                        process.returncode,
+                        len(stdout_str),
+                        len(stderr_str),
+                    )
+                    raise EmptyResponseError("Inference returned empty response")
+
+                return GenerationResult(
+                    text=cleaned_text,
+                    model=self.inference_settings.model_name,
+                )
+
+            finally:
+                # Ensure the temporary prompt file is safely removed in every path:
+                # success, failure, timeout, cancellation, or exception.
+                if prompt_file_path is not None:
+                    try:
+                        if os.path.exists(prompt_file_path):
+                            os.remove(prompt_file_path)
+                    except Exception as e_clean:
+                        logger.warning("Failed to remove temporary prompt file %s: %s", prompt_file_path, e_clean)
