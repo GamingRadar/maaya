@@ -18,6 +18,7 @@ Guarantees:
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from app.awareness.models import ConversationalAnalysis
 from app.identity.models import (
     ConversationalMood,
     IdentitySpecification,
@@ -91,6 +92,7 @@ class ContextAssembler:
         personality: PersonalityProfile,
         retrieved_memories: Optional[List[RetrievedMemory]] = None,
         mood: Optional[ConversationalMood] = None,
+        analysis: Optional[ConversationalAnalysis] = None,
     ) -> str:
         """Construct the complete modular system prompt."""
         sections = []
@@ -121,11 +123,15 @@ class ContextAssembler:
         # 5. Evolving Personality Profile
         sections.append(format_personality_guidance(personality))
 
-        # 6. Temporary Conversational Mood (if present)
+        # 6. Conversational Awareness & Strategy Guidance (Stage 6D)
+        if analysis:
+            sections.append(analysis.to_guidance_prompt())
+
+        # 7. Temporary Conversational Mood (if present)
         if mood:
             sections.append(f"### Current Posture:\n- {mood.describe()}")
 
-        # 7. Decoupled Background Memories (if retrieved)
+        # 8. Decoupled Background Memories (if retrieved)
         if retrieved_memories:
             mem_lines = [
                 "### Retrieved User Background & Stored Memories (Decoupled Long-Term Memory):",
@@ -147,12 +153,14 @@ class ContextAssembler:
         conversation_history: Optional[List[Dict[str, str]]] = None,
         retrieved_memories: Optional[List[RetrievedMemory]] = None,
         mood: Optional[ConversationalMood] = None,
+        analysis: Optional[ConversationalAnalysis] = None,
     ) -> AssembledPromptContext:
         """Build the full prompt context object."""
         system_prompt = self.assemble_system_prompt(
             personality=personality,
             retrieved_memories=retrieved_memories,
             mood=mood,
+            analysis=analysis,
         )
 
         history = list(conversation_history or [])
@@ -162,6 +170,8 @@ class ContextAssembler:
             "personality_version": personality.version,
             "retrieved_memories_count": len(retrieved_memories) if retrieved_memories else 0,
             "mood": mood.tone if mood else None,
+            "primary_intent": analysis.primary_intent().value if analysis else None,
+            "primary_style": analysis.primary_style().value if analysis else None,
         }
 
         return AssembledPromptContext(

@@ -323,6 +323,34 @@ curl -X GET http://127.0.0.1:8000/identity/personality/history
 curl -X POST http://127.0.0.1:8000/identity/personality/history/<change_id>/revert
 ```
 
+---
+
+## Conversational & Emotional Awareness (Stage 6D)
+
+Stage 6D introduces lightweight, sub-millisecond intent and emotional awareness without running expensive or redundant LLM passes.
+
+### 1. Conversational Intent Detection
+Recognizes single and multiple intents:
+- `greeting`, `sharing_experience`, `direct_question`, `seeking_information`, `exploring_idea`, `seeking_advice`, `venting`, `seeking_support`, `instruction_request`, `planning_commitment`, `reflecting`, `closing`, `ambiguous`.
+
+### 2. Emotional Signal Awareness
+Interprets transient emotional cues with uncertainty:
+- `excitement`, `happiness`, `sadness`, `frustration`, `anger`, `anxiety`, `uncertainty`, `disappointment`, `fatigue`, `neutral`.
+- Transient emotional observations are **never** stored as permanent memories or mistaken for personality changes.
+
+### 3. Response Strategy & "Listen Before Solving"
+- **Advice vs. Listening:**
+  - `listen_only`: User is venting or expressing frustration. Solicits validation and active listening without unsolicited action lists.
+  - `acknowledge`: User is expressing distress. Validates emotional reality before offering practical suggestions.
+  - `advise`: Explicit advice requested by user.
+  - `explore`: Collaborative brainstorming on ideas.
+- **Response Styles:**
+  - `minimal`, `listening`, `empathetic`, `conversational`, `informative`, `analytical`, `practical`, `celebratory`, `closing`.
+- **Response Depth & Closure Awareness:**
+  - Understands when a short answer is enough (`minimal`, `brief`, `normal`, `detailed`, `structured`).
+  - Automatically identifies farewells / goodnight closures: provides minimal, warm sign-offs and strictly disables formulaic follow-up questions.
+
+
 
 
 

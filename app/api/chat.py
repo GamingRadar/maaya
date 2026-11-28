@@ -18,6 +18,7 @@ from app.engine.exceptions import (
     ModelNotFoundError,
     ProcessExecutionError,
 )
+from app.awareness.analyzer import ConversationalAnalyzer
 from app.engine.gemma import GemmaEngine
 from app.identity.context_assembler import ContextAssembler
 from app.identity.models import ConversationalMood
@@ -34,11 +35,13 @@ engine = GemmaEngine(
     personality_settings=settings.personality,
 )
 
-# Stage 6B & 6C services
+# Stage 6B, 6C & 6D services
+conversational_analyzer = ConversationalAnalyzer()
 context_assembler = ContextAssembler()
 extraction_adapter = GemmaExtractionAdapter(engine)
 extraction_processor = ExtractionProcessor(db, extraction_adapter)
 retrieval_service = MemoryRetrievalService(db)
+
 
 
 
@@ -173,6 +176,16 @@ async def chat_handler(request: Request) -> JSONResponse:
             if m.status == "completed"
         ]
 
+    # 7. Conversational and Emotional Awareness Analysis (Stage 6D)
+    analysis = None
+    try:
+        analysis = conversational_analyzer.analyze(
+            user_message=message,
+            recent_history=conv_history_payload,
+        )
+    except Exception as exc:
+        logger.warning("Conversational analysis failed (falling back to standard): %s", exc)
+
     # Assemble model-independent prompt context
     assembled = context_assembler.assemble_context(
         user_message=message,
@@ -180,6 +193,7 @@ async def chat_handler(request: Request) -> JSONResponse:
         conversation_history=conv_history_payload,
         retrieved_memories=retrieved_memories,
         mood=mood,
+        analysis=analysis,
     )
 
     try:

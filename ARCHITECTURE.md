@@ -144,6 +144,17 @@ MAAYA is an offline-first personal AI assistant and reflective thinking partner 
   - Explicitly protects core identity and safety guidelines from hostile prompts or contradictory retrieved memories.
   - Enables zero-friction model migration: the assembled prompt context is pure text with role turns, requiring no model-specific token dependencies.
 
+### `app.awareness` (Conversational & Emotional Awareness - Stage 6D)
+- Fast, deterministic intent and emotional cue analysis layer (runs in <1ms without extra LLM passes).
+- **`ConversationalAnalyzer`:**
+  - Multi-intent classification: `greeting`, `sharing_experience`, `direct_question`, `seeking_information`, `exploring_idea`, `seeking_advice`, `venting`, `seeking_support`, `instruction_request`, `planning_commitment`, `reflecting`, `closing`, `ambiguous`.
+  - Emotional signals with confidence: `excitement`, `happiness`, `sadness`, `frustration`, `anger`, `anxiety`, `uncertainty`, `disappointment`, `fatigue`, `neutral`.
+  - Distinguishes transient feelings from durable memories (transient emotions are never automatically saved to long-term memory).
+  - Enforces "listen before solving" strategy (`AdvicePosturing.LISTEN_ONLY` vs `ACKNOWLEDGE_FIRST` vs `ADVICE_REQUESTED`).
+  - Dynamic response styles: `minimal`, `listening`, `empathetic`, `conversational`, `informative`, `analytical`, `practical`, `celebratory`, `closing`.
+  - Response depth bounding (`minimal`, `brief`, `normal`, `detailed`, `structured`) and closure awareness (strictly suppresses formulaic follow-up questions upon conversation exit).
+- Supplies concise guidance into `ContextAssembler` to direct model tone without leaking classifier metadata.
+
 ### `app.projects` (Idea Vault & Planning)
 - Manages discrete user projects, goals, decisions, and related tasks.
 - Links project notes and decisions to conversations where they originated.
