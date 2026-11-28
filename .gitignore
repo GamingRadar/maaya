@@ -91,3 +91,7 @@ Thumbs.db
 *.tmp
 .termux_history
 
+# Inference diagnostic artifacts (opt-in, never committed)
+# Activated by MAAYA_KEEP_FAILED_INFERENCE_ARTIFACTS=1
+data/inference_diagnostics/
+

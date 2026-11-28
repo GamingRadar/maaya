@@ -7,15 +7,21 @@ Safely invokes the Termux-packaged llama-cli on Android/ARM64, handling:
 - Deterministic prompt budget management (never sends oversized prompts)
 - Hardened assistant response extraction (never leaks system prompt text)
 - Comprehensive error handling without leaking filesystem paths or traces
+- Opt-in diagnostic artifact preservation (MAAYA_KEEP_FAILED_INFERENCE_ARTIFACTS=1)
 """
 
 import asyncio
+import datetime
 import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
+import time
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional
 
 from app.config import InferenceSettings, PersonalitySettings
@@ -230,6 +236,189 @@ _ECHO_MARKERS = (
     "<start_of_turn>user",
     "available commands:",
 )
+
+
+# ---------------------------------------------------------------------------
+# Opt-in inference diagnostic artifact system
+# ---------------------------------------------------------------------------
+#
+# Activated only when the environment variable
+#   MAAYA_KEEP_FAILED_INFERENCE_ARTIFACTS=1
+# is set before the server starts.
+#
+# When enabled and an inference fails (empty response or echo detection),
+# the following are written to data/inference_diagnostics/ :
+#
+#   <timestamp>_<uuid>_prompt.txt      — exact prompt sent to llama-cli (UTF-8)
+#   <timestamp>_<uuid>_stdout.txt      — raw stdout captured from the process
+#   <timestamp>_<uuid>_stderr.txt      — raw stderr captured from the process
+#   <timestamp>_<uuid>_meta.txt        — safe metadata (no prompt body in logs)
+#   <timestamp>_<uuid>_replay.sh       — shell script to replay the exact call
+#
+# This directory is listed in .gitignore. Files are created with mode 0o600
+# (owner read/write only) where the platform supports it.
+#
+# When the env var is unset (default), no artifacts are written and all
+# temporary prompt files are deleted as normal.
+
+_DIAG_ENV_VAR = "MAAYA_KEEP_FAILED_INFERENCE_ARTIFACTS"
+_DIAG_SUBDIR = Path("data") / "inference_diagnostics"
+
+
+def _diagnostics_enabled() -> bool:
+    """Return True only when the opt-in env var is explicitly set to '1'."""
+    return os.environ.get(_DIAG_ENV_VAR, "").strip() == "1"
+
+
+def _diag_dir() -> Path:
+    """Return (and create) the diagnostics directory relative to cwd.
+
+    Uses a path under the existing data/ directory so it is already
+    covered by the data/ entry in .gitignore.
+    """
+    d = _DIAG_SUBDIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _restrict_file(path: str) -> None:
+    """Attempt to set file permissions to owner-read/write only (0o600).
+
+    Silently skips on platforms where chmod is not meaningful (e.g. Windows).
+    """
+    try:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except (AttributeError, NotImplementedError, OSError):
+        pass
+
+
+def _write_artifact(path: Path, content: str) -> None:
+    """Write content to path with restricted permissions, logging any failure."""
+    try:
+        path.write_text(content, encoding="utf-8")
+        _restrict_file(str(path))
+    except Exception as exc:
+        logger.warning("Failed to write diagnostic artifact %s: %s", path.name, exc)
+
+
+def preserve_failed_inference_artifacts(
+    *,
+    prompt: str,
+    prompt_file_path: Optional[str],
+    cmd: List[str],
+    stdout_str: str,
+    stderr_str: str,
+    returncode: Optional[int],
+    timed_out: bool,
+    elapsed_seconds: float,
+) -> None:
+    """Write diagnostic artifacts for a failed inference attempt.
+
+    Called only when MAAYA_KEEP_FAILED_INFERENCE_ARTIFACTS=1.
+    Writes five files to data/inference_diagnostics/ — the exact prompt,
+    raw stdout, raw stderr, human-readable metadata, and a replay script.
+
+    No prompt contents are written to the application log.  Only safe
+    metadata (lengths, line counts, exit code, timing) is logged.
+
+    Args:
+        prompt: The exact formatted prompt string written to the prompt file.
+        prompt_file_path: Path of the temp prompt file (may already be deleted).
+        cmd: Exact subprocess argv list (paths safe to log).
+        stdout_str: Decoded stdout from the process.
+        stderr_str: Decoded stderr from the process.
+        returncode: Process exit code, or None if process never started.
+        timed_out: Whether an asyncio.TimeoutError occurred.
+        elapsed_seconds: Wall-clock seconds from subprocess start to completion.
+    """
+    try:
+        diag_dir = _diag_dir()
+        ts = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        uid = uuid.uuid4().hex[:8]
+        stem = f"{ts}_{uid}"
+
+        prompt_bytes = prompt.encode("utf-8")
+        prompt_lines = prompt.count("\n")
+        ends_with_newline = prompt.endswith("\n")
+        prompt_tail_300 = prompt[-300:] if len(prompt) > 300 else prompt
+
+        # Reconstruct the replay command (paths from cmd, not from logs)
+        # Replace the prompt-file argument with the preserved artifact path
+        replay_prompt_path = diag_dir / f"{stem}_prompt.txt"
+        replay_cmd_parts = []
+        i = 0
+        while i < len(cmd):
+            if cmd[i] == "-f" and i + 1 < len(cmd):
+                replay_cmd_parts.append("-f")
+                # Use the preserved artifact path, not the (deleted) temp path
+                replay_cmd_parts.append(str(replay_prompt_path))
+                i += 2
+            else:
+                replay_cmd_parts.append(cmd[i])
+                i += 1
+
+        replay_sh = "#!/bin/sh\n# Replay exact failed MAAYA inference request\n# Generated: {ts}\n{cmd}\n".format(
+            ts=ts,
+            cmd=" ".join(repr(p) for p in replay_cmd_parts),
+        )
+
+        meta = (
+            f"=== MAAYA Inference Diagnostic Artifact ===\n"
+            f"Timestamp (UTC): {ts}\n"
+            f"Run ID:          {uid}\n"
+            f"\n"
+            f"--- Executable ---\n"
+            f"Path: {cmd[0] if cmd else '(unknown)'}\n"
+            f"\n"
+            f"--- Argument Vector (prompt body excluded) ---\n"
+        )
+        for arg in cmd:
+            meta += f"  {arg!r}\n"
+        meta += (
+            f"\n"
+            f"--- Prompt File ---\n"
+            f"Temp path at time of call: {prompt_file_path!r}\n"
+            f"UTF-8 byte size:           {len(prompt_bytes)}\n"
+            f"Line count:                {prompt_lines}\n"
+            f"Ends with newline:         {ends_with_newline}\n"
+            f"\n"
+            f"--- Process Outcome ---\n"
+            f"Exit code:                 {returncode!r}\n"
+            f"Timed out:                 {timed_out}\n"
+            f"Elapsed (seconds):         {elapsed_seconds:.3f}\n"
+            f"\n"
+            f"--- Output Sizes ---\n"
+            f"stdout bytes:              {len(stdout_str.encode('utf-8', errors='replace'))}\n"
+            f"stderr bytes:              {len(stderr_str.encode('utf-8', errors='replace'))}\n"
+            f"\n"
+            f"--- Final 300 chars of Prompt (artifact only, not in logs) ---\n"
+            f"{prompt_tail_300!r}\n"
+        )
+
+        _write_artifact(diag_dir / f"{stem}_prompt.txt", prompt)
+        _write_artifact(diag_dir / f"{stem}_stdout.txt", stdout_str)
+        _write_artifact(diag_dir / f"{stem}_stderr.txt", stderr_str)
+        _write_artifact(diag_dir / f"{stem}_meta.txt", meta)
+        _write_artifact(diag_dir / f"{stem}_replay.sh", replay_sh)
+
+        logger.warning(
+            "[DIAG] Failed inference artifacts written to data/inference_diagnostics/%s_*"
+            " | prompt_bytes=%d, prompt_lines=%d, ends_newline=%s"
+            " | stdout_bytes=%d, stderr_bytes=%d, returncode=%r, timed_out=%s, elapsed=%.3fs"
+            " | Disable with unset %s",
+            stem,
+            len(prompt_bytes),
+            prompt_lines,
+            ends_with_newline,
+            len(stdout_str.encode("utf-8", errors="replace")),
+            len(stderr_str.encode("utf-8", errors="replace")),
+            returncode,
+            timed_out,
+            elapsed_seconds,
+            _DIAG_ENV_VAR,
+        )
+    except Exception as exc:
+        logger.warning("preserve_failed_inference_artifacts: unexpected error: %s", exc)
 
 
 def _contains_prompt_echo(text: str, prompt: str) -> bool:
@@ -464,6 +653,15 @@ class GemmaEngine:
             # Using a dedicated prompt file guarantees full byte-for-byte UTF-8 delivery.
             prompt_file_path = None
             process = None
+            # Captured outputs; initialised before the try so the finally block can
+            # pass them to preserve_failed_inference_artifacts even if they were never
+            # populated (e.g. subprocess creation failed before communicate()).
+            stdout_str: str = ""
+            stderr_str: str = ""
+            returncode: Optional[int] = None
+            timed_out: bool = False
+            cmd: List[str] = []
+            _start_time: float = 0.0
             try:
                 # Create temporary file in standard system / Termux temp directory
                 with tempfile.NamedTemporaryFile(
@@ -476,6 +674,16 @@ class GemmaEngine:
                     pf.write(prompt)
                     pf.flush()
                     prompt_file_path = pf.name
+
+                # Log safe prompt-file metadata (never log the prompt body itself)
+                _prompt_bytes = prompt.encode("utf-8")
+                logger.info(
+                    "Prompt file written: path_len=%d, utf8_bytes=%d, lines=%d, ends_newline=%s",
+                    len(prompt_file_path),
+                    len(_prompt_bytes),
+                    prompt.count("\n"),
+                    prompt.endswith("\n"),
+                )
 
                 # Invocation configuration:
                 # -st (--single-turn) guarantees non-interactive exit after one response
@@ -495,13 +703,17 @@ class GemmaEngine:
                 ]
 
                 logger.info(
-                    "Executing inference: threads=%d, context_size=%d, estimated_prompt_tokens=%d",
+                    "Executing inference: exe=%s, threads=%d, context_size=%d,"
+                    " max_tokens=%d, estimated_prompt_tokens=%d",
+                    exe_path,
                     self.inference_settings.threads,
                     self.inference_settings.context_size,
+                    self.inference_settings.max_tokens,
                     budget.estimated_tokens,
                 )
 
                 # 6. Spawn subprocess safely without shell=True
+                _start_time = time.monotonic()
                 try:
                     process = await asyncio.create_subprocess_exec(
                         *cmd,
@@ -519,6 +731,7 @@ class GemmaEngine:
                         timeout=self.inference_settings.timeout,
                     )
                 except asyncio.TimeoutError:
+                    timed_out = True
                     logger.warning(
                         "Inference subprocess timed out after %s seconds; terminating process",
                         self.inference_settings.timeout,
@@ -559,25 +772,37 @@ class GemmaEngine:
 
                 stdout_str = stdout_data.decode("utf-8", errors="replace")
                 stderr_str = stderr_data.decode("utf-8", errors="replace")
+                returncode = process.returncode
+                _elapsed = time.monotonic() - _start_time
 
-                # Diagnostic logging (safe metadata only)
+                # Diagnostic logging (safe metadata only — no prompt body, no stdout body)
                 logger.info(
-                    "Subprocess finished: returncode=%d, stdout_len=%d, stderr_len=%d",
-                    process.returncode,
+                    "Subprocess finished: returncode=%d, stdout_len=%d, stderr_len=%d,"
+                    " elapsed=%.3fs",
+                    returncode,
                     len(stdout_str),
                     len(stderr_str),
+                    _elapsed,
                 )
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug("stdout sample: %r", stdout_str[:80])
-                    logger.debug("stderr sample: %r", stderr_str[:80])
 
                 # 8. Check exit code — non-zero always means failure
-                if process.returncode != 0:
+                if returncode != 0:
                     logger.error(
                         "Inference subprocess exited with code %d. Stderr snippet: %s",
-                        process.returncode,
+                        returncode,
                         stderr_str[:120].strip(),
                     )
+                    if _diagnostics_enabled():
+                        preserve_failed_inference_artifacts(
+                            prompt=prompt,
+                            prompt_file_path=prompt_file_path,
+                            cmd=cmd,
+                            stdout_str=stdout_str,
+                            stderr_str=stderr_str,
+                            returncode=returncode,
+                            timed_out=False,
+                            elapsed_seconds=_elapsed,
+                        )
                     raise ProcessExecutionError("Inference process failed")
 
                 # 9. Extract the generated assistant response strictly from stdout.
@@ -589,10 +814,21 @@ class GemmaEngine:
                     logger.warning(
                         "Inference completed (code %d) but extracted text from stdout was empty "
                         "or contained only echoed prompt. stdout_len=%d, stderr_len=%d",
-                        process.returncode,
+                        returncode,
                         len(stdout_str),
                         len(stderr_str),
                     )
+                    if _diagnostics_enabled():
+                        preserve_failed_inference_artifacts(
+                            prompt=prompt,
+                            prompt_file_path=prompt_file_path,
+                            cmd=cmd,
+                            stdout_str=stdout_str,
+                            stderr_str=stderr_str,
+                            returncode=returncode,
+                            timed_out=False,
+                            elapsed_seconds=_elapsed,
+                        )
                     raise EmptyResponseError("Inference returned empty response")
 
                 return GenerationResult(
@@ -603,9 +839,13 @@ class GemmaEngine:
             finally:
                 # Ensure the temporary prompt file is safely removed in every path:
                 # success, failure, timeout, cancellation, or exception.
+                # Diagnostics mode may have already preserved a copy to the artifact
+                # directory — the original temp file is still deleted.
                 if prompt_file_path is not None:
                     try:
                         if os.path.exists(prompt_file_path):
                             os.remove(prompt_file_path)
                     except Exception as e_clean:
-                        logger.warning("Failed to remove temporary prompt file %s: %s", prompt_file_path, e_clean)
+                        logger.warning(
+                            "Failed to remove temporary prompt file: %s", e_clean
+                        )
