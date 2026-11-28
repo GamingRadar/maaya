@@ -273,30 +273,56 @@ curl -X DELETE http://127.0.0.1:8000/memories/relationships/<rel_id>
 
 ---
 
-## Memory Extraction, Retrieval & Summaries (Stage 6B)
+## Identity & Evolving Personality (Stage 6C)
 
-Stage 6B adds:
-1. **Model-Independent Extractor Pipeline (`app/memory/extractor.py`):**
-   - Pluggable `ExtractionModelAdapter` interface.
-   - Constrained JSON generation via `GemmaExtractionAdapter`.
-   - Filters out casual greetings, conversational filler, and sensitive information.
-   - Enforces epistemic accuracy (reflective observations must be inferred).
-2. **Durable Job Queue (`app/memory/processor.py`):**
-   - SQLite-backed `extraction_jobs` with states (`pending`, `processing`, `completed`, `failed`).
-   - Crash recovery (`recover_stale_jobs`) resets stuck jobs on startup.
-   - Retry limits and error recording prevent infinite failure loops.
-   - Asynchronous execution preserves responsive chat turns.
-3. **Deduplication & Conflict Detection (`app/memory/matcher.py`):**
-   - Token overlap matching prevents duplicate active memories.
-   - Contradiction detection links opposing facts with `CONTRADICTS` relationships instead of silent overwrites.
-   - Atomic superseding replaces outdated facts when confirmed by the user.
-4. **Context-Aware Retrieval & Branch Isolation (`app/memory/retrieval.py`):**
-   - Retrieves active memories matching message keywords.
-   - Strictly enforces branch isolation: branch conversations can access shared + their own branch memories; shared conversations can never see branch-isolated memories.
-   - Injects bounded memory context into LLM prompts without allowing memory content to hijack system persona.
-5. **Hierarchical Summaries (`app/memory/summarizer.py`):**
-   - Three levels: Conversation sessions, user context overview, and projects/topics.
-   - Stored in `summaries` table with source references to raw messages and memories.
+MAAYA's identity is **model-independent**: her core character, ethics, and companion persona belong to the system, not the underlying language model.
+
+### 1. Stable Core Identity & Values
+- **Archetype:** Thoughtful personal companion and executive thinking partner (inspired by the Holmes-Watson analytical and supportive dynamic).
+- **Invariant Core Values:** Honesty and intellectual integrity (never fabricate facts or claim unperformed actions), respect for user autonomy, warmth without emotional manipulation, intellectual curiosity, respectful disagreement without sycophancy, discretion, and privacy.
+- **Behavioral Boundaries:** Reject artificial jealousy, guilt, or possessiveness; distinguish verified facts from inferences; never end every response formulaically with a question.
+
+### 2. Evolving Personality Profile
+Captured in SQLite (`personality_profile` table) on a [0.0, 1.0] scale with versioning and full audit logging (`personality_change_history` table):
+- `warmth`, `humour`, `playfulness`, `directness`, `formality`, `conversational_energy`, `emotional_expressiveness`, `intellectual_curiosity`, `initiative`, `familiarity`.
+- Historical changes can be inspected and reverted.
+
+### 3. Model-Independent Context Assembler (`app/identity/context_assembler.py`)
+Modular prompt assembly combining:
+1. Stable Identity & Archetype
+2. Foundational Values & Behavioral Boundaries
+3. Natural Companion Persona Expressions
+4. Evolving Personality Tone Guidance
+5. Temporary Session Mood/Posture
+6. Decoupled Retrieved User Memories (strictly guarded from overriding identity)
+7. Chronological Conversation History
+
+### 4. Identity & Personality REST Endpoints
+
+```bash
+# Inspect stable core identity specification
+curl -X GET http://127.0.0.1:8000/identity
+
+# Inspect current evolving personality profile
+curl -X GET http://127.0.0.1:8000/identity/personality
+
+# Update an evolving personality trait
+curl -X PATCH http://127.0.0.1:8000/identity/personality \
+  -H "Content-Type: application/json" \
+  -d '{
+    "trait_name": "directness",
+    "new_value": 0.85,
+    "reason": "User prefers more concise and candid responses",
+    "is_explicit_request": true
+  }'
+
+# View personality change audit history
+curl -X GET http://127.0.0.1:8000/identity/personality/history
+
+# Revert a personality change
+curl -X POST http://127.0.0.1:8000/identity/personality/history/<change_id>/revert
+```
+
 
 
 

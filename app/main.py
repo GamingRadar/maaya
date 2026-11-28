@@ -13,6 +13,13 @@ from app.api.conversations import (
     get_conversation_handler,
     list_conversations_handler,
 )
+from app.api.identity import (
+    get_identity_spec_handler,
+    get_personality_handler,
+    list_personality_changes_handler,
+    revert_personality_change_handler,
+    update_personality_trait_handler,
+)
 from app.api.memory import (
     archive_memory_handler,
     create_memory_handler,
@@ -64,6 +71,11 @@ routes = [
     Route("/conversations", endpoint=list_conversations_handler, methods=["GET"]),
     Route("/conversations/{conversation_id}", endpoint=get_conversation_handler, methods=["GET"]),
     Route("/conversations/{conversation_id}", endpoint=delete_conversation_handler, methods=["DELETE"]),
+    Route("/identity", endpoint=get_identity_spec_handler, methods=["GET"]),
+    Route("/identity/personality", endpoint=get_personality_handler, methods=["GET"]),
+    Route("/identity/personality", endpoint=update_personality_trait_handler, methods=["PATCH"]),
+    Route("/identity/personality/history", endpoint=list_personality_changes_handler, methods=["GET"]),
+    Route("/identity/personality/history/{change_id}/revert", endpoint=revert_personality_change_handler, methods=["POST"]),
     Route("/memories", endpoint=create_memory_handler, methods=["POST"]),
     Route("/memories", endpoint=list_memories_handler, methods=["GET"]),
     Route("/memories/search", endpoint=query_memories_handler, methods=["GET"]),

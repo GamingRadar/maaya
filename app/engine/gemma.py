@@ -195,7 +195,12 @@ class GemmaEngine:
             raise ModelNotFoundError("Model file not found")
         return path
 
-    async def generate(self, user_message: str, history: Optional[list] = None) -> GenerationResult:
+    async def generate(
+        self,
+        user_message: str,
+        history: Optional[list] = None,
+        system_prompt: Optional[str] = None,
+    ) -> GenerationResult:
         """Execute inference subprocess for a user message, protected by concurrency lock."""
         async with self._lock:
             # 1. Validate environment
@@ -203,8 +208,9 @@ class GemmaEngine:
             model_path = self._resolve_model()
 
             # 2. Build prompt and CLI arguments
+            effective_system = system_prompt or self.personality_settings.system_prompt
             prompt = format_gemma_prompt(
-                self.personality_settings.system_prompt,
+                effective_system,
                 user_message,
                 history=history,
             )

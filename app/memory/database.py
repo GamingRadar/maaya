@@ -12,6 +12,10 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 import uuid
 
+from app.identity.models import (
+    PersonalityChangeRecord,
+    PersonalityProfile,
+)
 from app.memory.models import (
     EpistemicStatus,
     ExtractionJob,
@@ -139,6 +143,14 @@ class Database:
             if current_version < 3:
                 self._migrate_to_v3(conn)
 
+            # 4. Check and apply Migration to Version 4: Personality & Change History
+            cursor = conn.execute("SELECT MAX(version) as max_v FROM schema_version;")
+            row = cursor.fetchone()
+            current_version = row["max_v"] if row and row["max_v"] is not None else 3
+
+            if current_version < 4:
+                self._migrate_to_v4(conn)
+
     def _migrate_to_v2(self, conn: sqlite3.Connection) -> None:
         """Apply schema version 2: Memories and Memory Relationships."""
         conn.execute(
@@ -243,6 +255,79 @@ class Database:
             "INSERT INTO schema_version (version, applied_at) VALUES (3, ?);",
             (utc_now_iso(),),
         )
+
+    def _migrate_to_v4(self, conn: sqlite3.Connection) -> None:
+        """Apply schema version 4: Personality Profile and Personality Change History."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS personality_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                warmth REAL NOT NULL,
+                humour REAL NOT NULL,
+                playfulness REAL NOT NULL,
+                directness REAL NOT NULL,
+                formality REAL NOT NULL,
+                conversational_energy REAL NOT NULL,
+                emotional_expressiveness REAL NOT NULL,
+                intellectual_curiosity REAL NOT NULL,
+                initiative REAL NOT NULL,
+                familiarity REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS personality_change_history (
+                id TEXT PRIMARY KEY,
+                trait_name TEXT NOT NULL,
+                previous_value REAL NOT NULL,
+                new_value REAL NOT NULL,
+                reason TEXT NOT NULL,
+                is_explicit_request INTEGER NOT NULL DEFAULT 0,
+                source_conversation_id TEXT,
+                applied_at TEXT NOT NULL,
+                reverted_at TEXT,
+                FOREIGN KEY (source_conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
+            );
+            """
+        )
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pers_history_applied ON personality_change_history(applied_at DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pers_history_trait ON personality_change_history(trait_name);")
+
+        # Initialize default personality profile row if not present
+        defaults = PersonalityProfile()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO personality_profile (
+                id, warmth, humour, playfulness, directness, formality,
+                conversational_energy, emotional_expressiveness, intellectual_curiosity,
+                initiative, familiarity, version, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
+            """,
+            (
+                defaults.warmth,
+                defaults.humour,
+                defaults.playfulness,
+                defaults.directness,
+                defaults.formality,
+                defaults.conversational_energy,
+                defaults.emotional_expressiveness,
+                defaults.intellectual_curiosity,
+                defaults.initiative,
+                defaults.familiarity,
+                utc_now_iso(),
+            ),
+        )
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (4, ?);",
+            (utc_now_iso(),),
+        )
+
 
 
     # --------------------------------------------------------------------------
@@ -922,8 +1007,176 @@ class Database:
             return [self._row_to_summary(r) for r in rows]
 
     # --------------------------------------------------------------------------
+    # Personality & Identity Operations (Stage 6C)
+    # --------------------------------------------------------------------------
+
+    def get_personality_profile(self) -> PersonalityProfile:
+        """Fetch current evolving personality profile from database, or fallback to defaults."""
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM personality_profile WHERE id = 1;").fetchone()
+            if row:
+                return PersonalityProfile(
+                    warmth=row["warmth"],
+                    humour=row["humour"],
+                    playfulness=row["playfulness"],
+                    directness=row["directness"],
+                    formality=row["formality"],
+                    conversational_energy=row["conversational_energy"],
+                    emotional_expressiveness=row["emotional_expressiveness"],
+                    intellectual_curiosity=row["intellectual_curiosity"],
+                    initiative=row["initiative"],
+                    familiarity=row["familiarity"],
+                    version=row["version"],
+                    updated_at=row["updated_at"],
+                )
+            # Create defaults if missing
+            defaults = PersonalityProfile()
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO personality_profile (
+                    id, warmth, humour, playfulness, directness, formality,
+                    conversational_energy, emotional_expressiveness, intellectual_curiosity,
+                    initiative, familiarity, version, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
+                """,
+                (
+                    defaults.warmth,
+                    defaults.humour,
+                    defaults.playfulness,
+                    defaults.directness,
+                    defaults.formality,
+                    defaults.conversational_energy,
+                    defaults.emotional_expressiveness,
+                    defaults.intellectual_curiosity,
+                    defaults.initiative,
+                    defaults.familiarity,
+                    now,
+                ),
+            )
+            return defaults
+
+    def update_personality_trait(
+        self,
+        trait_name: str,
+        new_value: float,
+        reason: str,
+        is_explicit_request: bool = False,
+        source_conversation_id: Optional[str] = None,
+    ) -> PersonalityProfile:
+        """Update a specific personality trait with full change audit tracking."""
+        valid_traits = {
+            "warmth", "humour", "playfulness", "directness", "formality",
+            "conversational_energy", "emotional_expressiveness",
+            "intellectual_curiosity", "initiative", "familiarity",
+        }
+        if trait_name not in valid_traits:
+            raise ValueError(f"Invalid personality trait '{trait_name}'. Valid: {list(valid_traits)}")
+
+        clamped_value = max(0.0, min(1.0, float(new_value)))
+        current = self.get_personality_profile()
+        previous_val = getattr(current, trait_name)
+
+        now = utc_now_iso()
+        record_id = str(uuid.uuid4())
+
+        with self.get_connection() as conn:
+            # 1. Update trait and bump version
+            conn.execute(
+                f"""
+                UPDATE personality_profile
+                SET {trait_name} = ?, version = version + 1, updated_at = ?
+                WHERE id = 1;
+                """,
+                (clamped_value, now),
+            )
+
+            # 2. Record change in audit history
+            conn.execute(
+                """
+                INSERT INTO personality_change_history (
+                    id, trait_name, previous_value, new_value, reason,
+                    is_explicit_request, source_conversation_id, applied_at, reverted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL);
+                """,
+                (
+                    record_id,
+                    trait_name,
+                    previous_val,
+                    clamped_value,
+                    reason,
+                    1 if is_explicit_request else 0,
+                    source_conversation_id,
+                    now,
+                ),
+            )
+
+        return self.get_personality_profile()
+
+    def list_personality_changes(self, limit: int = 50) -> List[PersonalityChangeRecord]:
+        """Fetch audit log of personality modifications."""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, trait_name, previous_value, new_value, reason,
+                       is_explicit_request, source_conversation_id, applied_at, reverted_at
+                FROM personality_change_history
+                ORDER BY applied_at DESC
+                LIMIT ?;
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                PersonalityChangeRecord(
+                    id=r["id"],
+                    trait_name=r["trait_name"],
+                    previous_value=r["previous_value"],
+                    new_value=r["new_value"],
+                    reason=r["reason"],
+                    is_explicit_request=bool(r["is_explicit_request"]),
+                    source_conversation_id=r["source_conversation_id"],
+                    applied_at=r["applied_at"],
+                    reverted_at=r["reverted_at"],
+                )
+                for r in rows
+            ]
+
+    def revert_personality_change(self, change_id: str) -> Optional[PersonalityProfile]:
+        """Revert a historical personality modification back to its previous value."""
+        now = utc_now_iso()
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM personality_change_history WHERE id = ?;",
+                (change_id,),
+            ).fetchone()
+            if not row or row["reverted_at"] is not None:
+                return None
+
+            trait_name = row["trait_name"]
+            prev_value = row["previous_value"]
+
+            # Revert the trait in profile
+            conn.execute(
+                f"""
+                UPDATE personality_profile
+                SET {trait_name} = ?, version = version + 1, updated_at = ?
+                WHERE id = 1;
+                """,
+                (prev_value, now),
+            )
+
+            # Mark change record as reverted
+            conn.execute(
+                "UPDATE personality_change_history SET reverted_at = ? WHERE id = ?;",
+                (now, change_id),
+            )
+
+        return self.get_personality_profile()
+
+    # --------------------------------------------------------------------------
     # Internal Helpers
     # --------------------------------------------------------------------------
+
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> ExtractionJob:

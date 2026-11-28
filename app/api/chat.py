@@ -19,10 +19,12 @@ from app.engine.exceptions import (
     ProcessExecutionError,
 )
 from app.engine.gemma import GemmaEngine
+from app.identity.context_assembler import ContextAssembler
+from app.identity.models import ConversationalMood
 from app.memory.database import Message
 from app.memory.extractor import GemmaExtractionAdapter
 from app.memory.processor import ExtractionProcessor
-from app.memory.retrieval import MemoryRetrievalService, format_memories_for_prompt
+from app.memory.retrieval import MemoryRetrievalService
 
 logger = logging.getLogger("maaya.api.chat")
 
@@ -32,10 +34,12 @@ engine = GemmaEngine(
     personality_settings=settings.personality,
 )
 
-# Stage 6B services
+# Stage 6B & 6C services
+context_assembler = ContextAssembler()
 extraction_adapter = GemmaExtractionAdapter(engine)
 extraction_processor = ExtractionProcessor(db, extraction_adapter)
 retrieval_service = MemoryRetrievalService(db)
+
 
 
 
@@ -135,37 +139,55 @@ async def chat_handler(request: Request) -> JSONResponse:
             db.update_conversation_title(conversation_id, new_title)
 
     # 5. Retrieve relevant memories for prompt context (bounded to top relevant)
-    # Branch scope handling: check if body specifies branch_id
     branch_id = body.get("branch_id")
-    memory_context_str = ""
+    retrieved_memories = []
     try:
         retrieved_memories = retrieval_service.retrieve_relevant_memories(
             query=message,
             branch_id=branch_id,
             max_results=3,
         )
-        if retrieved_memories:
-            memory_context_str = format_memories_for_prompt(retrieved_memories)
     except Exception as exc:
         logger.warning("Failed to retrieve memories for prompt: %s", exc)
 
-    # Convert history_messages to role/content list
-    history_payload = []
-    if memory_context_str:
-        # Prepend memory context into system instructions
-        history_payload.append({"role": "system", "content": memory_context_str})
+    # 6. Fetch current evolving personality profile
+    try:
+        personality = db.get_personality_profile()
+    except Exception as e_pers:
+        logger.warning("Failed to load personality profile, using defaults: %s", e_pers)
+        from app.identity.models import PersonalityProfile
+        personality = PersonalityProfile()
 
+    # Optional temporary mood in request
+    mood = None
+    mood_str = body.get("mood")
+    if isinstance(mood_str, str) and mood_str.strip():
+        mood = ConversationalMood(tone=mood_str.strip())
+
+    # Build pure conversation history
+    conv_history_payload = []
     if conv:
-        history_payload.extend([
+        conv_history_payload = [
             {"role": m.role, "content": m.content}
             for m in history_messages
             if m.status == "completed"
-        ])
+        ]
 
-    effective_history = history_payload if (conv or memory_context_str) else None
+    # Assemble model-independent prompt context
+    assembled = context_assembler.assemble_context(
+        user_message=message,
+        personality=personality,
+        conversation_history=conv_history_payload,
+        retrieved_memories=retrieved_memories,
+        mood=mood,
+    )
 
     try:
-        result = await engine.generate(message, history=effective_history)
+        result = await engine.generate(
+            user_message=message,
+            history=assembled.history if conv else None,
+            system_prompt=assembled.system_prompt,
+        )
 
         # If conversation exists, persist assistant response and enqueue extraction
         if conv and user_msg_id:

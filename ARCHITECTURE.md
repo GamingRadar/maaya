@@ -128,6 +128,22 @@ MAAYA is an offline-first personal AI assistant and reflective thinking partner 
     - Retains traceability to source messages and memories without replacing raw conversation logs.
 - **Note on Future Scope:** Stage 6B establishes automated extraction, durable jobs, retrieval, and hierarchical summaries. Semantic embeddings, vector databases, and UI graph visualization belong to later stages.
 
+### `app.identity` (Identity & Evolving Personality - Stage 6C)
+- Decouples MAAYA's core identity, foundational ethics, and companion persona from the underlying language model.
+- **`IdentitySpecification` (`STABLE_IDENTITY`):** Code/config-backed invariant principles:
+  - Personal AI companion combining executive assistant capability with warm companionship.
+  - Invariant core values: honesty and intellectual integrity, respect for autonomy, emotional sensitivity, intellectual curiosity, respectful disagreement, reliability, and privacy.
+  - Strict behavioral boundaries: no fabrication of facts or actions, clear epistemic distinctions (knowledge vs inference), no sycophancy, and rejection of emotional manipulation, guilt, or possessiveness.
+  - Natural companion expressions: authentic warmth, celebrating milestones, acknowledging reconnects without simulated work claims.
+- **`PersonalityProfile` (SQLite Schema v4):**
+  - Evolving traits captured on a normalized [0.0, 1.0] scale (`warmth`, `directness`, `humour`, `playfulness`, `formality`, `conversational_energy`, `emotional_expressiveness`, `intellectual_curiosity`, `initiative`, `familiarity`).
+  - Full audit tracking in `personality_change_history` table (previous value, new value, reason, explicit vs inferred, timestamps, and one-click reversion).
+  - Explicit separation: MAAYA's evolving personality is stored separately from user perceptions and user memories.
+- **`ContextAssembler` (Model-Independent Assembly):**
+  - Builds modular system prompts combining stable identity, behavioral boundaries, persona expressions, personality tone guidance, temporary session mood, and retrieved background memories.
+  - Explicitly protects core identity and safety guidelines from hostile prompts or contradictory retrieved memories.
+  - Enables zero-friction model migration: the assembled prompt context is pure text with role turns, requiring no model-specific token dependencies.
+
 ### `app.projects` (Idea Vault & Planning)
 - Manages discrete user projects, goals, decisions, and related tasks.
 - Links project notes and decisions to conversations where they originated.
