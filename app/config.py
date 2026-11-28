@@ -8,9 +8,12 @@ to avoid heavyweight C/Rust extensions (such as pydantic-core) on Android / Term
 """
 
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+_logger = logging.getLogger("maaya.config")
 
 # Use standard library tomllib (Python 3.11+) or tomli fallback (Python 3.10)
 try:
@@ -47,7 +50,11 @@ class InferenceSettings:
     # Default model path pointing to target device storage layout (~/MAAYA/models/)
     model_path: str = os.path.expanduser("~/MAAYA/models/google_gemma-3-1b-it-Q4_K_M.gguf")
     threads: int = 2
-    context_size: int = 512
+    # Context window size in tokens.
+    # Default 2048 provides enough room for identity prompt + history + generation.
+    # Previously hardcoded as 512, which caused "request exceeds context size" errors
+    # when Stage 6 assembled identity + memories + history.
+    context_size: int = 2048
     max_tokens: int = 256
     timeout: float = 180.0
     temperature: float = 0.7
@@ -82,7 +89,16 @@ def _filter_dataclass_fields(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_settings(config_path: Optional[Path] = None) -> Settings:
-    """Load settings from a TOML configuration file if available, or return defaults."""
+    """Load settings from a TOML configuration file if available, or return defaults.
+
+    Resolution order:
+    1. Explicit config_path argument (if provided and exists).
+    2. config.toml in the current working directory (if present).
+    3. Built-in dataclass defaults (context_size=2048, etc.).
+
+    Any field not specified in the config file falls back to the dataclass default,
+    so a minimal config.toml touching only [inference] threads will not reset context_size.
+    """
     if config_path is None:
         candidate = Path("config.toml")
         if candidate.is_file():
@@ -107,5 +123,20 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
     return Settings()
 
 
-# Global settings instance
+def _log_effective_settings(s: Settings) -> None:
+    """Emit a startup diagnostic making the effective runtime configuration visible in logs."""
+    _logger.info(
+        "MAAYA effective configuration: context_size=%d tokens, max_tokens=%d, "
+        "timeout=%.1fs, threads=%d, mode=%s",
+        s.inference.context_size,
+        s.inference.max_tokens,
+        s.inference.timeout,
+        s.inference.threads,
+        s.inference.mode,
+    )
+
+
+# Global settings instance — resolved once at startup.
+# The effective context_size is logged so it is always visible in server logs.
 settings = load_settings()
+_log_effective_settings(settings)

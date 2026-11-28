@@ -23,3 +23,12 @@ class ProcessExecutionError(InferenceError):
 
 class EmptyResponseError(InferenceError):
     """Raised when inference finishes but returns no usable output."""
+
+
+class PromptBudgetExceededError(InferenceError):
+    """Raised when the assembled prompt cannot fit within the effective context budget
+    even after applying the deterministic trimming strategy.
+
+    This prevents sending an oversized prompt to llama-cli, which would produce the
+    'request (N tokens) exceeds the available context size' error on the device.
+    """

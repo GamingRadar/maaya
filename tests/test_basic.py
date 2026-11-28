@@ -22,7 +22,7 @@ def test_default_settings():
     assert settings.app.port == 8000
     assert settings.inference.mode in ["cli", "server"]
     assert settings.inference.threads == 2
-    assert settings.inference.context_size == 512
+    assert settings.inference.context_size == 2048
     assert settings.inference.max_tokens == 256
     assert settings.inference.timeout == 180.0
     assert settings.app.max_message_length == 4096

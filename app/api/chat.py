@@ -17,6 +17,7 @@ from app.engine.exceptions import (
     InferenceTimeoutError,
     ModelNotFoundError,
     ProcessExecutionError,
+    PromptBudgetExceededError,
 )
 from app.awareness.analyzer import ConversationalAnalyzer
 from app.engine.gemma import GemmaEngine
@@ -260,6 +261,14 @@ async def chat_handler(request: Request) -> JSONResponse:
         return JSONResponse(
             {"error": "Inference process failed"},
             status_code=500,
+        )
+    except PromptBudgetExceededError as exc:
+        logger.error("Prompt budget exceeded: %s", exc)
+        if user_msg_id:
+            db.update_message_status(user_msg_id, "failed")
+        return JSONResponse(
+            {"error": "Message context is too large to process. Please start a new conversation."},
+            status_code=413,
         )
     except Exception as exc:
         logger.error("Unexpected error during chat inference: %s", type(exc).__name__)
